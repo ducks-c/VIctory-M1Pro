@@ -1560,6 +1560,24 @@ enum Step {
     Memory(usize),
 }
 
+#[derive(Default)]
+struct PtrHasher(u64);
+
+impl std::hash::Hasher for PtrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+    }
+    fn write_usize(&mut self, i: usize) {
+        let x = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 32);
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -3532,15 +3550,16 @@ impl HostList {
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         side: u8,
         writes: bool,
+        whole: bool,
     ) -> Option<bool> {
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         match twins.entry(std::sync::Arc::as_ptr(depth) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(crate::twin::Use::new(depth, side, writes));
+                v.insert(crate::twin::Use::new(depth, side, writes, whole));
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let copy = o.get_mut().again(side, writes);
+                let copy = o.get_mut().again(side, writes, whole);
                 if copy.is_some() || writes {
                     self.changed_something();
                 }
@@ -6371,6 +6390,7 @@ impl Meter {
                 crate::texture::ALIAS_COPIES.swap(0, Ordering::Relaxed) as f64 / report_frames,
                 crate::twin::COPIES.swap(0, Ordering::Relaxed) as f64 / report_frames,
             );
+            crate::twin::log(report_frames);
             #[cfg(feature = "diagnostics")]
             {
                 if let Some([(local, budget), (system, system_budget)]) = video_memory() {
