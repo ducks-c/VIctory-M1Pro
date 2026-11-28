@@ -45,8 +45,30 @@ pub(crate) fn output_size(width: u32, height: u32) -> (u32, u32) {
     limit.map_or((width, height), |limit| fit_output(width, height, limit))
 }
 
+/// Optional 5-tap Contrast Adaptive Sharpening on the 3D scene plane (`picture`)
+/// only (`VICTORY_SHARPEN=0.0..=1.0`, default `0.0`). Never touches Plane 1
+/// (`overlay`), so 1080p HUD/menus stay crisp native.
+fn parse_sharpen(val: &str) -> f32 {
+    val.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 1.0))
+}
+
+fn sharpen() -> f32 {
+    static SHARP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SHARP.get_or_init(|| {
+        let s = parse_sharpen(&std::env::var("VICTORY_SHARPEN").unwrap_or_default());
+        if s > 0.0 {
+            tracing::info!(sharpen = s, "scene CAS sharpening active in display composer (VICTORY_SHARPEN)");
+        }
+        s
+    })
+}
+
 const SOURCE: &str = r#"
-cbuffer C : register(b0) { uint width; uint height; uint overWidth; uint overHeight; uint outWidth; uint outHeight; };
+cbuffer C : register(b0) { uint width; uint height; uint overWidth; uint overHeight; uint outWidth; uint outHeight; float sharpen; };
 Texture2D<float4> picture : register(t0);
 Texture2D<float4> overlay : register(t1);
 RWTexture2D<float4> result : register(u0);
@@ -57,6 +79,20 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (width != outWidth || height != outHeight)
         pixel = (2 * id.xy + 1) * uint2(width, height) / (2 * uint2(outWidth, outHeight));
     float4 p = picture.Load(int3(pixel, 0));
+    if (sharpen > 0.0 && width > 1 && height > 1) {
+        int2 ip = (int2)pixel;
+        int2 mxCoord = int2((int)width - 1, (int)height - 1);
+        float3 n = picture.Load(int3(clamp(ip + int2(0, -1), int2(0, 0), mxCoord), 0)).rgb;
+        float3 s = picture.Load(int3(clamp(ip + int2(0, 1), int2(0, 0), mxCoord), 0)).rgb;
+        float3 e = picture.Load(int3(clamp(ip + int2(1, 0), int2(0, 0), mxCoord), 0)).rgb;
+        float3 w = picture.Load(int3(clamp(ip + int2(-1, 0), int2(0, 0), mxCoord), 0)).rgb;
+        float3 c = p.rgb;
+        float3 mn = min(c, min(min(n, s), min(e, w)));
+        float3 mx = max(c, max(max(n, s), max(e, w)));
+        float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+        float3 weight = amp * (-sharpen * 0.2);
+        p.rgb = saturate((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight));
+    }
     if (overWidth == 0) {
         result[id.xy] = p;
         return;
@@ -84,7 +120,7 @@ impl Compositor {
             Param::Table(&ranges),
             Param::Constants {
                 register: 0,
-                count: 6,
+                count: 7,
             },
         ];
         let (root, pso) = crate::compute::pipeline(SOURCE, s!("composite"), 0, &params)?;
@@ -164,7 +200,7 @@ impl Compositor {
                 let d = texture.GetDesc();
                 (d.Width as u32, d.Height)
             });
-            let constants = [p.Width as u32, p.Height, ow, oh, out.Width as u32, out.Height];
+            let constants = [p.Width as u32, p.Height, ow, oh, out.Width as u32, out.Height, sharpen().to_bits()];
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pso);

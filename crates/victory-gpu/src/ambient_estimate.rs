@@ -536,8 +536,21 @@ impl Pass {
             let table = self.table(host, l, Some(light), depth, None);
             // (The probe may leave the gather out: the points stay.)
             if depth.is_some() && left_out() & set::NO_GATHER == 0 {
-                self.run(list, "place", &self.place, &constants, table, [set::CX / 8, set::CY / 4, 1]);
-                self.run(list, "gather", &self.gather, &constants, table, [set::PX / 8, set::PY / 2, 1]);
+                // Skip duplicate `place` + `gather` when invoked multiple times on
+                // the same command list in one frame at the same depth resolution.
+                const POINTS_USE: usize = usize::MAX - 0x79;
+                static LAST_GATHER: Mutex<(usize, u64, [u32; 2])> = Mutex::new((0, u64::MAX, [0, 0]));
+                let list_id = list as *const HostList as usize;
+                let frame = crate::frame::current();
+                let fresh_list = list.first_use(POINTS_USE);
+                let mut last = LAST_GATHER.lock().unwrap_or_else(|e| e.into_inner());
+                let run_gather = fresh_list || *last != (list_id, frame, size);
+                *last = (list_id, frame, size);
+                drop(last);
+                if run_gather {
+                    self.run(list, "place", &self.place, &constants, table, [set::CX / 8, set::CY / 4, 1]);
+                    self.run(list, "gather", &self.gather, &constants, table, [set::PX.div_ceil(8), set::PY.div_ceil(8), 1]);
+                }
             }
             self.run(list, "raise", &self.raise, &constants, table, [size[0].div_ceil(8), size[1].div_ceil(8), 1]);
         }

@@ -3,7 +3,31 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::sync::OnceLock;
+
 use windows::Win32::Graphics::Direct3D12::*;
+
+/// Caps dynamic console samplers' anisotropic filtering (`VICTORY_MAX_ANISO`,
+/// 1..=16; default 16). Affects runtime sampler descriptors in the sampler heap
+/// only — never touches static samplers or invalidates cached shader pipelines.
+fn max_aniso() -> u32 {
+    static CAP: OnceLock<u32> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("VICTORY_MAX_ANISO")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|v| v.clamp(1, 16))
+            .unwrap_or(16);
+        if cap < 16 {
+            tracing::info!(max_aniso = cap, "anisotropic filtering cap active (VICTORY_MAX_ANISO)");
+        }
+        cap
+    })
+}
+
+fn clamp_aniso(anisotropy: u32, cap: u32) -> u32 {
+    anisotropy.clamp(1, cap.clamp(1, 16))
+}
 
 /// Whether the host GPU filters anisotropically with point mips
 /// (`D3D12_OPTIONS19`, optional): asked once. Older runtimes do not know
@@ -95,7 +119,7 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         } else {
             bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
         },
-        MaxAnisotropy: if aniso { anisotropy.clamp(1, 16) } else { 1 },
+        MaxAnisotropy: if aniso { clamp_aniso(anisotropy, max_aniso()) } else { 1 },
         ComparisonFunc: if reduction == 1 {
             D3D12_COMPARISON_FUNC(compare as i32)
         } else {

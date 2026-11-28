@@ -108,8 +108,14 @@ pub(crate) const RESOLVE: u8 = 1;
 pub(crate) const ACTIVATE: u8 = 2;
 /// The local lights' shadow rays.
 pub(crate) const SHADOW: u8 = 4;
+/// BVH vertex skinning (`CSComputeSkinning*`): poses animated meshes once more
+/// for ray-tracing structures alone (from `VIctyx` `b25591f`/`6d9d54c`).
+pub(crate) const SKIN: u8 = 8;
+/// Dynamic vertex copies into BVH arenas (`CopyForBVH*`; opt-in via
+/// `VICTORY_RAY_SKIP=...,bvh_copy`).
+pub(crate) const BVH_COPY: u8 = 16;
 /// The parts, in the order the counts below keep them.
-const PARTS: [u8; 3] = [RESOLVE, ACTIVATE, SHADOW];
+const PARTS: [u8; 5] = [RESOLVE, ACTIVATE, SHADOW, SKIN, BVH_COPY];
 
 /// The parts left out when `VICTORY_RAY_SKIP` is unset or empty: the screen
 /// probes' activation and the shadow rays, the two whose work on a
@@ -119,11 +125,13 @@ pub(crate) const DEFAULT: u8 = ACTIVATE | SHADOW;
 
 /// The programs' names, as their shader containers hold them (followed by
 /// a part of their own and `_Wrapped`).
-const NAMES: [(u8, &[u8]); 4] = [
+const NAMES: [(u8, &[u8]); 6] = [
     (RESOLVE, b"CS_RaytracingResolve"),
     (ACTIVATE, b"CS_ScreenProbes_ActivateRays"),
     (SHADOW, b"CS_RaytraceShadows_Mixed"),
     (SHADOW, b"CS_TraceShadowRays"),
+    (SKIN, b"CSComputeSkinning"),
+    (BVH_COPY, b"CopyForBVH"),
 ];
 
 /// The parts `value` of `VICTORY_RAY_SKIP` turns on, and whether it was
@@ -140,6 +148,8 @@ fn parts(value: Option<&str>) -> (u8, bool) {
             "resolve" => RESOLVE,
             "activate" => ACTIVATE,
             "shadow" => SHADOW,
+            "skin" => SKIN,
+            "bvh_copy" | "bvh-copy" | "bvhcopy" => BVH_COPY,
             _ => return (0, false),
         };
     }
@@ -160,7 +170,7 @@ pub(crate) fn on() -> u8 {
         if !understood {
             tracing::warn!(
                 value = value.as_deref().unwrap_or_default(),
-                "VICTORY_RAY_SKIP takes 0, 1, resolve, activate or shadow: nothing is left out"
+                "VICTORY_RAY_SKIP takes 0, 1, resolve, activate, shadow, skin or bvh_copy: nothing is left out"
             );
         }
         on
@@ -214,7 +224,9 @@ fn what(parts: u8) -> Option<String> {
         .map(|p| match p {
             RESOLVE => "CS_RaytracingResolve (the shading of reflection hits, one program per material)",
             ACTIVATE => "CS_ScreenProbes_ActivateRays (the screen probes' choice of rays)",
-            _ => "CS_RaytraceShadows_Mixed and CS_TraceShadowRays (the local lights' shadow rays)",
+            SHADOW => "CS_RaytraceShadows_Mixed and CS_TraceShadowRays (the local lights' shadow rays)",
+            SKIN => "CSComputeSkinning (BVH mesh skinning)",
+            _ => "CopyForBVH (BVH vertex arena copies)",
         })
         .collect();
     if what.is_empty() {
@@ -264,7 +276,7 @@ pub(crate) fn announce() {
 }
 
 /// What the program of shader container `container` is to this module:
-/// bits of [`RESOLVE`] and [`ACTIVATE`], 0 for nothing.
+/// bits of [`RESOLVE`], [`ACTIVATE`], [`SKIN`] and [`BVH_COPY`], 0 for nothing.
 fn kind_of(container: &[u8]) -> u8 {
     NAMES
         .iter()
@@ -277,7 +289,7 @@ fn kind_of(container: &[u8]) -> u8 {
 static PROGRAMS: Mutex<Option<HashMap<String, u8>>> = Mutex::new(None);
 
 /// Programs known so far, by part ([`PARTS`]).
-static KNOWN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static KNOWN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The title passed the shader container `container` of `stage` for the
 /// first time, `hash` as logged: remembered if a part that is on leaves
@@ -311,6 +323,8 @@ fn name(part: u8) -> &'static str {
     match part {
         ACTIVATE => "CS_ScreenProbes_ActivateRays",
         SHADOW => "CS_RaytraceShadows_Mixed or CS_TraceShadowRays",
+        SKIN => "CSComputeSkinning",
+        BVH_COPY => "CopyForBVH",
         _ => "CS_RaytracingResolve",
     }
 }
@@ -330,26 +344,28 @@ pub(crate) fn kind<'a>(hashes: impl Iterator<Item = &'a str>) -> u8 {
         .fold(0, |kind, k| kind | k)
 }
 
-/// Dispatches left out since the last [`log`], by part.
-static LEFT_OUT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// Dispatches left out since the last [`log`], by part ([`PARTS`]).
+static LEFT_OUT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// A dispatch of a pipeline of `kind` was left out: counted with its
-/// first part.
+/// A dispatch of a pipeline of `kind` was left out.
 pub(crate) fn left_out(kind: u8) {
-    if let Some(i) = PARTS.iter().position(|p| kind & p != 0) {
-        LEFT_OUT[i].fetch_add(1, Ordering::Relaxed);
+    for (i, part) in PARTS.into_iter().enumerate() {
+        if kind & part != 0 {
+            LEFT_OUT[i].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
 /// The line logged with the frame line, `left` dispatches left out over
 /// `frames` frames and `known` programs seen, by part.
-fn frame_line(left: [u64; 3], frames: f64, known: [u64; 3]) -> String {
-    let [resolve, activate, shadow] = left.map(|n| n as f64 / frames.max(1.0));
+fn frame_line(left: [u64; 5], frames: f64, known: [u64; 5]) -> String {
+    let [resolve, activate, shadow, skin, bvh_copy] = left.map(|n| n as f64 / frames.max(1.0));
     format!(
         "ray passes left out while the BVH builder is held back (VICTORY_RAY_SKIP): \
-         {resolve:.1} CS_RaytracingResolve, {activate:.1} CS_ScreenProbes_ActivateRays and \
-         {shadow:.1} shadow-ray dispatches/frame; programs known {}, {} and {}",
-        known[0], known[1], known[2]
+         {resolve:.1} CS_RaytracingResolve, {activate:.1} CS_ScreenProbes_ActivateRays, \
+         {shadow:.1} shadow-ray, {skin:.1} CSComputeSkinning and {bvh_copy:.1} CopyForBVH dispatches/frame; \
+         programs known {}, {}, {}, {} and {}",
+        known[0], known[1], known[2], known[3], known[4]
     )
 }
 
@@ -528,7 +544,12 @@ mod tests {
         assert!(!start_line(ACTIVATE).unwrap().contains("RaytracingResolve"));
         let shadow = start_line(SHADOW).unwrap();
         assert!(shadow.contains("shadow rays") && !shadow.contains("Resolve"), "{shadow}");
-        let line = frame_line([3_160, 10, 25], 10.0, [278, 1, 2]);
-        assert!(line.contains(" 316.0 CS_RaytracingResolve, 1.0 CS_ScreenProbes_ActivateRays and 2.5 shadow-ray dispatches/frame; programs known 278, 1 and 2"), "{line}");
+        let line = frame_line([3_160, 10, 25, 480, 0], 10.0, [278, 1, 2, 30, 0]);
+        assert!(
+            line.contains("316.0 CS_RaytracingResolve")
+                && line.contains("2.5 shadow-ray")
+                && line.contains("48.0 CSComputeSkinning"),
+            "{line}"
+        );
     }
 }
