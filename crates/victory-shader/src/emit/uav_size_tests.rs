@@ -146,6 +146,7 @@ fn lowered_with(writes: bool, numbers: bool, level0: bool) -> lower::Lowered {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         halves_local: Default::default(),

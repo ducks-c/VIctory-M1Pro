@@ -151,6 +151,7 @@ fn converted(forms: &[Form]) -> Vec<Option<u32>> {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
@@ -478,6 +479,7 @@ fn lowered_wave64(
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         halves_local: lower::HalvesLocal {

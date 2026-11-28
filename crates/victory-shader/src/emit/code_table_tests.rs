@@ -120,6 +120,7 @@ fn lowered(native: &NativeProgram, code_table_loads: bool) -> Result<lower::Lowe
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,

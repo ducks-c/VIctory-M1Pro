@@ -152,6 +152,7 @@ fn lower(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         mac: Default::default(),
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,

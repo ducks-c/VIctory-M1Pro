@@ -160,6 +160,7 @@ fn with_lds(words: &[u32], reads: bool, race: bool, mac: Mac) -> Result<lower::L
             atomic_locks: false,
             atomic_lock_rounds: false,
             atomic_umax: false,
+            racy_minmax: false,
             bias_as_gradients: false,
             narrow_waves: true,
             halves_local: HalvesLocal { reads, lds: race },

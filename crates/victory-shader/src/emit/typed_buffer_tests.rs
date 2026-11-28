@@ -113,6 +113,7 @@ fn lowered() -> lower::Lowered {
         atomic_locks: false,
         atomic_lock_rounds: false,
         atomic_umax: false,
+        racy_minmax: false,
         bias_as_gradients: false,
         narrow_waves: false,
         halves_local: Default::default(),

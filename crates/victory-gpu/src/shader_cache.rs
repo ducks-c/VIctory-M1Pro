@@ -125,6 +125,23 @@ fn atomic_umax() -> bool {
     })
 }
 
+/// Whether a compute or mesh program's glc-clear 64-bit min or max runs
+/// without its lock (`victory_shader::emit::Options::racy_minmax`):
+/// `VICTORY_ATOMIC_RACY=1`, opt-in. On an M1 Max the hair visibility pass
+/// (`CS_VisHair`) costs ~158 ms of a ~517 ms GPU frame (leaving the pass
+/// out), and without the locks the frame took ~29 ms less GPU
+/// (docs/m1-max.md, 2026-11-27). Only with [`atomic_locks`].
+fn racy_minmax() -> bool {
+    static RACY: OnceLock<bool> = OnceLock::new();
+    *RACY.get_or_init(|| {
+        let on = atomic_locks() && crate::switch::on("VICTORY_ATOMIC_RACY");
+        if on {
+            tracing::info!("VICTORY_ATOMIC_RACY=1: compute programs' 64-bit min/max without locks");
+        }
+        on
+    })
+}
+
 /// The rounds, given whether the locks are on and
 /// `VICTORY_ATOMIC_LOCK_ROUNDS`: on with the locks unless it is `0`.
 fn rounds_on(locks: bool, var: Option<&str>) -> bool {
@@ -394,6 +411,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         options.uav_size_level0,
         options.halves_walk,
     );
+    // And racy 64-bit min/max in compute and mesh (`VICTORY_ATOMIC_RACY=1`,
+    // #680); only with atomic locks, off adds nothing.
+    let key = if locks && options.racy_minmax {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"racy minmax");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the Mac port's hand-over before half-local reads
     // (`VICTORY_HALVES_ACROSS=1`); off, it adds nothing.
     let key = if options.halves_across {
@@ -638,6 +665,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         atomic_locks: atomic_locks(),
         atomic_lock_rounds: atomic_lock_rounds(),
         atomic_umax: atomic_umax(),
+        racy_minmax: racy_minmax(),
         bias_as_gradients: bias_as_gradients(),
         host_wave32: host_wave32(),
         narrow_waves: narrow_waves(),
