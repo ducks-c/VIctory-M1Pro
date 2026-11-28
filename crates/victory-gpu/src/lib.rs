@@ -48,7 +48,7 @@ mod alias_plan;
 mod batch;
 #[cfg(windows)]
 mod bindless;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod capture;
 #[cfg(any(windows, test))]
 mod caption;

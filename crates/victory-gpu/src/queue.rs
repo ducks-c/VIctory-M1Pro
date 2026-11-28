@@ -848,9 +848,10 @@ extern "system" fn present(
     // them, so that both tell the same frame as the world's first.
     #[cfg(windows)]
     let drawn = crate::draw::drawn();
+    #[cfg(windows)]
+    crate::capture::presented(frame);
     #[cfg(all(windows, feature = "diagnostics"))]
     {
-        crate::capture::presented(frame);
         if crate::capture::listed(frame) || crate::capture::has_targets() {
             // mac (`VICTORY_LANDER=2`): the targets as the flights left them.
             crate::host::present_ahead::settle_late(crate::host::present_ahead::S_CAPTURE);

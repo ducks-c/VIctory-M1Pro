@@ -224,6 +224,10 @@ pub(crate) fn save_read_back(
     }
 }
 
+#[cfg(feature = "diagnostics")]
+mod diag {
+    use super::*;
+
 /// With `VICTORY_DUMP_TARGETS` set: title textures the frames listed in
 /// `VICTORY_CAPTURE_FRAMES` render to or write, in first-use order, saved
 /// at that frame's present as `frame-<n>-<i>-<resource>-<w>x<h>-f<format>.png`
@@ -1057,14 +1061,26 @@ pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
 }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) use diag::*;
 
 #[cfg(test)]
+mod png_tests {
+    #[test]
+    fn crc_matches_the_png_check_value() {
+        assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
 mod tests {
     /// `VICTORY_PRESENT_TARGET`: size, format and an optional index; anything
     /// else is no value at all.
     #[test]
     fn present_target_values_are_read() {
-        use super::parse_present_spec as parse;
+        use super::diag::parse_present_spec as parse;
 
         assert_eq!(parse("3840x2160:10"), Some((3840, 2160, 10, 0)));
         assert_eq!(parse(" 1920 x 1080 : 28 : 2 "), Some((1920, 1080, 28, 2)));
@@ -1077,7 +1093,7 @@ mod tests {
 
     #[test]
     fn half_classifies_special_and_finite_values() {
-        use super::half;
+        use super::diag::half;
 
         assert!(half(0x7c01).is_nan());
         assert!(half(0xfe00).is_nan());
@@ -1091,7 +1107,7 @@ mod tests {
 
     #[test]
     fn packed_float_classifies_special_and_finite_values() {
-        use super::small_float;
+        use super::diag::small_float;
 
         for mantissa_bits in [5, 6] {
             let special = 31 << mantissa_bits;
@@ -1118,16 +1134,11 @@ mod tests {
         let expected = [0, 255, 0, 255, 255, 127, 0, 255];
         for (format, row) in [(10, half), (26, packed)] {
             assert_eq!(
-                super::to_rgba(format, 2, 1, row.len(), &row).as_deref(),
+                super::diag::to_rgba(format, 2, 1, row.len(), &row).as_deref(),
                 Some(&expected[..]),
                 "format {format}"
             );
         }
-    }
-
-    #[test]
-    fn crc_matches_the_png_check_value() {
-        assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
     }
 
     /// R16G16B16A16_UNORM is integers, not half floats; 89 is 10:10:10:2,
@@ -1137,24 +1148,24 @@ mod tests {
         // Red 0x8000 (a half-float -0), green 0x4000, blue 0.
         let unorm16 = [0x00, 0x80, 0x00, 0x40, 0, 0, 0xff, 0xff];
         assert_eq!(
-            super::to_rgba(11, 1, 1, 8, &unorm16),
+            super::diag::to_rgba(11, 1, 1, 8, &unorm16),
             Some(vec![255, 127, 0, 255])
         );
         // Red 0x3ff, green 0x1ff, blue 0, alpha 3.
         let xr = (0x3ffu32 | 0x1ff << 10 | 3 << 30).to_le_bytes();
         assert_eq!(
-            super::to_rgba(89, 1, 1, 4, &xr),
+            super::diag::to_rgba(89, 1, 1, 4, &xr),
             Some(vec![255, 127, 0, 255])
         );
         // B8G8R8A8 still swaps to RGBA.
         assert_eq!(
-            super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]),
+            super::diag::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]),
             Some(vec![3, 2, 1, 255])
         );
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "diagnostics"))]
 mod r32_tests {
     #[test]
     fn r32_integer_captures_scale_numeric_values() {
@@ -1162,8 +1173,8 @@ mod r32_tests {
         let signed = [-2i32, -1, 0].map(i32::to_le_bytes).concat();
         let expected = Some(vec![0, 0, 0, 255, 127, 127, 127, 255, 255, 255, 255, 255]);
 
-        assert_eq!(super::to_rgba(42, 3, 1, 12, &unsigned), expected);
-        assert_eq!(super::to_rgba(43, 3, 1, 12, &signed), expected);
+        assert_eq!(super::diag::to_rgba(42, 3, 1, 12, &unsigned), expected);
+        assert_eq!(super::diag::to_rgba(43, 3, 1, 12, &signed), expected);
     }
 
     #[test]
@@ -1172,8 +1183,8 @@ mod r32_tests {
         let signed = [-16_777_217i32, -16_777_216].map(i32::to_le_bytes).concat();
         let expected = Some(vec![0, 0, 0, 255, 255, 255, 255, 255]);
 
-        assert_eq!(super::to_rgba(42, 2, 1, 8, &unsigned), expected);
-        assert_eq!(super::to_rgba(43, 2, 1, 8, &signed), expected);
+        assert_eq!(super::diag::to_rgba(42, 2, 1, 8, &unsigned), expected);
+        assert_eq!(super::diag::to_rgba(43, 2, 1, 8, &signed), expected);
     }
 
     #[test]
@@ -1181,25 +1192,25 @@ mod r32_tests {
         let signed = [i32::MIN, -1, i32::MIN, 0, i32::MAX].map(i32::to_le_bytes).concat();
         let expected = Some(vec![0, 0, 0, 255, 127, 127, 127, 255, 127, 127, 127, 255, 255, 255, 255, 255]);
 
-        assert_eq!(super::to_rgba(43, 2, 2, 12, &signed), expected);
+        assert_eq!(super::diag::to_rgba(43, 2, 2, 12, &signed), expected);
     }
 
     #[test]
     fn r32_integer_captures_constant_uint_is_white() {
         let rows = [7u32; 2].map(u32::to_le_bytes).concat();
-        assert_eq!(super::to_rgba(42, 2, 1, 8, &rows), Some(vec![255; 8]));
+        assert_eq!(super::diag::to_rgba(42, 2, 1, 8, &rows), Some(vec![255; 8]));
     }
 
     #[test]
     fn r32_integer_captures_constant_sint_is_white() {
         let rows = [-7i32; 2].map(i32::to_le_bytes).concat();
-        assert_eq!(super::to_rgba(43, 2, 1, 8, &rows), Some(vec![255; 8]));
+        assert_eq!(super::diag::to_rgba(43, 2, 1, 8, &rows), Some(vec![255; 8]));
     }
 
     #[test]
     fn r32_integer_captures_constant_zero_is_black() {
         let expected = Some([0, 0, 0, 255].repeat(2));
-        assert_eq!(super::to_rgba(42, 2, 1, 8, &[0; 8]), expected);
-        assert_eq!(super::to_rgba(43, 2, 1, 8, &[0; 8]), expected);
+        assert_eq!(super::diag::to_rgba(42, 2, 1, 8, &[0; 8]), expected);
+        assert_eq!(super::diag::to_rgba(43, 2, 1, 8, &[0; 8]), expected);
     }
 }

@@ -6584,7 +6584,7 @@ impl Host {
             // in the list's own heap) goes behind the flights on the GPU, not
             // waited for, unless something at this present reads what they
             // write (`present_ahead::wait_reason`; then the present settled).
-            let ahead = present_ahead::goes_ahead(frame);
+            let ahead = present_ahead::goes_ahead(frame) && !crate::capture::wanted(frame);
             let slot = if ahead { p.ahead.slot(self, blended.is_some()) } else { None };
             if slot.is_none() && relay::on() && relay::in_air() {
                 present_ahead::settle_late(match present_ahead::wait_reason(frame) {
@@ -6638,7 +6638,6 @@ impl Host {
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list.CopyResource(&back, texture);
-            #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
@@ -6646,8 +6645,6 @@ impl Host {
             // it back at once.)
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_none() { crate::capture::probe(&self.device, list, texture) } else { None };
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
             list.ResourceBarrier(&[
                 transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
                 transition(
@@ -6667,7 +6664,6 @@ impl Host {
                 }
                 None => self.execute(&[&p.copy]),
             }
-            #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
