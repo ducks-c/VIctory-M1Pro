@@ -91,6 +91,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let asked = protect;
     let (lowest, highest) = address_range(flags);
     // mac: the protection as the title asked, before the console bits go.
     let asked = protect;
@@ -200,6 +201,10 @@ pub extern "system" fn XMemVirtualAlloc(
         if victory_gpu::physical_gpu_mode() {
             victory_gpu::alias_physical_reserved(at as usize, size);
         }
+    }
+    // Write-combined (`0x400`): memory the title's CPU writes and does not read.
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
     }
     if base.is_null() {
         tracing::debug!(
@@ -374,6 +379,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             if victory_gpu::alias_buffers() {
                 victory_gpu::unalias_region(address as usize);
             }
+            victory_gpu::title_memory_write_combined_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }

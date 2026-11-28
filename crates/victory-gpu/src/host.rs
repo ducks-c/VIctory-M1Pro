@@ -1307,8 +1307,9 @@ pub(crate) struct HostList {
     /// The draw or dispatch being recorded runs a program using title
     /// memory ([`HostList::writer_uses_memory`]).
     memory_writer: std::sync::atomic::AtomicBool,
-    /// The list that runs those transitions just before this one.
-    prelude: (ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    /// The list that runs those transitions just before this one (lazily created
+    /// when `VICTORY_PRELUDE_POOL=0`; otherwise taken per-submission from `PRELUDE_POOL`).
+    prelude: OnceLock<Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// mac: those of them using title memory (their writes can be withheld,
@@ -1420,6 +1421,85 @@ fn timing() -> bool {
 fn split_uav_srv_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_SPLIT_UAV_SRV_PRELUDE"))
+}
+
+/// Whether host lists' preludes come from one shared fence-tracked pool
+/// (`VICTORY_PRELUDE_POOL=1`; ported from `advantyx/VIctyx` `770ae7a`).
+pub(crate) fn prelude_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRELUDE_POOL").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_PRELUDE_POOL=1: sharing one fence-tracked pool of prelude command lists");
+        }
+        on
+    })
+}
+
+/// Maximum idle preludes kept in `PRELUDE_POOL`.
+const PRELUDE_POOL_IDLE: usize = 64;
+
+/// A pooled prelude: allocator, command list, and last signalled fence (`u64::MAX`
+/// while recorded for the submission currently being prepared).
+struct PooledPrelude(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64);
+
+// SAFETY: D3D12 objects are free-threaded; each pooled prelude is taken out
+// only after its previous fence completes.
+unsafe impl Send for PooledPrelude {}
+
+static PRELUDE_POOL: Mutex<Vec<PooledPrelude>> = Mutex::new(Vec::new());
+
+/// Preludes of the pool currently alive (`[0]`) and created since startup (`[1]`).
+pub(crate) static PRELUDE_POOL_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn take_prelude() -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList, bool) {
+    // SAFETY: our fence.
+    let completed = host().map_or(0, |h| unsafe { h.fence.GetCompletedValue() });
+    {
+        let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = pool.iter().position(|p| p.2 != u64::MAX && p.2 <= completed) {
+            let PooledPrelude(allocator, list, _) = pool.swap_remove(at);
+            return (allocator, list, false);
+        }
+    }
+    let Some((allocator, list)) = host().and_then(|h| h.make_prelude()) else {
+        fail(format_args!("no host list for a state prelude (VICTORY_PRELUDE_POOL=1)"));
+    };
+    PRELUDE_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+    PRELUDE_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+    (allocator, list, true)
+}
+
+/// Stamps preludes recorded for the current submission with `fence` and trims
+/// completed idle preludes past `PRELUDE_POOL_IDLE` outside the mutex.
+pub(crate) fn prelude_pool_sent(fence: u64) {
+    if !prelude_pool() {
+        return;
+    }
+    // SAFETY: our fence.
+    let completed = host().map_or(0, |h| unsafe { h.fence.GetCompletedValue() });
+    let gone = {
+        let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for p in pool.iter_mut().filter(|p| p.2 == u64::MAX) {
+            p.2 = fence;
+        }
+        let idle = pool.iter().filter(|p| p.2 <= completed).count();
+        let mut extra = idle.saturating_sub(PRELUDE_POOL_IDLE);
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while extra > 0 && i < pool.len() {
+            if pool[i].2 <= completed {
+                gone.push(pool.swap_remove(i));
+                extra -= 1;
+            } else {
+                i += 1;
+            }
+        }
+        gone
+    };
+    PRELUDE_POOL_STATS[0].fetch_sub(gone.len() as u64, Ordering::Relaxed);
+    drop(gone);
 }
 
 /// Names a host object for the device-removed report, which names the
@@ -1762,6 +1842,23 @@ impl Host {
         })
     }
 
+    /// A fresh closed allocator + command list pair for a host state prelude.
+    pub(crate) fn make_prelude(&self) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        // SAFETY: plain object creation.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = self
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .ok()?;
+            let list: ID3D12GraphicsCommandList = self
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .ok()?;
+            list.Close().ok()?;
+            Some((allocator, list))
+        }
+    }
+
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
@@ -1775,16 +1872,6 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude_allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let prelude: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &prelude_allocator,
-                None,
-            )?;
-            prelude.Close()?;
             let id = NEXT_LIST.fetch_add(1, Ordering::Relaxed);
             name(&list, || list_name(id));
             Ok(HostList {
@@ -1806,7 +1893,7 @@ impl Host {
                 widened_states: Mutex::default(),
                 ours: false.into(),
                 memory_writer: false.into(),
-                prelude: (prelude_allocator, prelude),
+                prelude: OnceLock::new(),
                 pipelines: Mutex::default(),
                 memory_programs: Mutex::default(),
                 id,
@@ -2544,6 +2631,7 @@ impl Host {
             }
             let _ = (i, started);
         }
+        prelude_pool_sent(*submitted);
         // The GPU fence has completed: return worker-owned staging chunks now.
         if let Some(u) = &uploads {
             u.release_worker();
@@ -3869,11 +3957,10 @@ impl HostList {
             left();
             return None;
         }
-        let (allocator, list) = &self.prelude;
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
+        // SAFETY: the prelude is not executing (a pooled one's last submission
+        // passed its fence; a list's own ran before the list finished); the textures are live.
+        let mut record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList, fresh: bool| unsafe {
+            (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 for (depth, to_depth) in &copies {
                     let Some(Some(twin)) = depth.twin.get() else { continue };
@@ -3903,10 +3990,23 @@ impl HostList {
                 list.Close()
             })
         };
-        left();
-        if let Err(e) = recorded {
+        if prelude_pool() {
+            let (allocator, list, made) = take_prelude();
+            if let Err(e) = record(&allocator, &list, made) {
+                fail(format_args!("a host state prelude did not record ({e})"));
+            }
+            left();
+            let out = list.cast().ok().map(|l| (l, uav_to_srv));
+            PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner()).push(PooledPrelude(allocator, list, u64::MAX));
+            return out;
+        }
+        let Some((allocator, list)) = self.prelude.get_or_init(|| host().and_then(|h| h.make_prelude())).as_ref() else {
+            fail(format_args!("no host list for a state prelude"));
+        };
+        if let Err(e) = record(allocator, list, false) {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
+        left();
         list.cast().ok().map(|list| (list, uav_to_srv))
     }
 
@@ -6391,6 +6491,20 @@ impl Meter {
                 crate::twin::COPIES.swap(0, Ordering::Relaxed) as f64 / report_frames,
             );
             crate::twin::log(report_frames);
+            if prelude_pool() {
+                tracing::info!(
+                    "prelude pool: {} alive, {} made (VICTORY_PRELUDE_POOL)",
+                    PRELUDE_POOL_STATS[0].load(Ordering::Relaxed),
+                    PRELUDE_POOL_STATS[1].load(Ordering::Relaxed),
+                );
+            }
+            let (capped, capped_saved) = crate::resource::capped_texture_counts();
+            if capped > 0 {
+                tracing::info!(
+                    "capped BC world textures: {capped} (~{:.0} MB saved; VICTORY_TEXTURE_MAX_DIM)",
+                    capped_saved as f64 / 1e6,
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 if let Some([(local, budget), (system, system_budget)]) = video_memory() {

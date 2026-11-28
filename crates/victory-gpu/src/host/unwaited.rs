@@ -813,6 +813,7 @@ impl Host {
             }
             queue.Signal(&self.fence, *submitted)
         };
+        crate::host::prelude_pool_sent(if signalled.is_ok() { *submitted } else { 0 });
         match &signalled {
             // The event is asked for now, as for a waited submission, and
             // only wakes the wait: the fence's value decides
@@ -1204,6 +1205,9 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::resource::life::note(0, crate::resource::life::RAN, value, 0);
+        if signalled {
+            crate::host::prelude_pool_sent(value);
+        }
         // mac: the look here, the landing on the lander's thread.
         if super::lander::on()
             && let Some(host) = host()

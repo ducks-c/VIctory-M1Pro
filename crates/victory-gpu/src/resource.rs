@@ -105,6 +105,37 @@ pub(crate) struct AllocationInfo {
     alignment: u64,
 }
 
+impl ResourceDesc {
+    /// This texture's description from mip `base` down (used when capping
+    /// streamed BC world textures).
+    #[cfg(windows)]
+    fn from_level(&self, base: u32) -> ResourceDesc {
+        let mut d = *self;
+        let mips = mip_count(self);
+        if base > 0 && mips > 0 {
+            let base = base.min(mips - 1);
+            d.width = (d.width >> base).max(1);
+            d.height = (d.height >> base).max(1);
+            d.mip_levels = (mips - base) as u16;
+        }
+        d
+    }
+}
+
+/// Whether `format` is a BC1–BC7 block-compressed texture (world/material/ped
+/// textures; excludes uncompressed UI/HUD/loading/font/LUT surfaces).
+#[cfg(windows)]
+fn is_bc_format(format: u32) -> bool {
+    matches!(pc_format(format), 70..=84 | 94..=99)
+}
+
+/// Whether `format` is a BC4 or BC5 auxiliary material map (normal, roughness,
+/// AO, mask — never primary RGB albedo/UI).
+#[cfg(windows)]
+fn is_bc_aux_format(format: u32) -> bool {
+    matches!(pc_format(format), 79..=84)
+}
+
 const _: () = assert!(size_of::<HeapProperties>() == 20);
 const _: () = assert!(size_of::<HeapDesc>() == 48);
 const _: () = assert!(size_of::<ResourceDesc>() == 56);
@@ -900,6 +931,8 @@ pub(crate) struct HostTexture {
     heap_writable: std::sync::atomic::AtomicBool,
     /// Its uploads from title memory (`crate::texture`), made on first use.
     pub(crate) staging: std::sync::Mutex<Option<std::sync::Arc<crate::texture::Staging>>>,
+    /// First console mip held in `texture` (`0` unless BC world-capped).
+    pub(crate) base_mip: u32,
     /// A depth texture's writable twin (`crate::twin`), made with its first
     /// unordered access view; `None` inside if it has none.
     pub(crate) twin: std::sync::OnceLock<Option<crate::twin::Twin>>,
@@ -939,6 +972,9 @@ impl HostTexture {
         });
         TEXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         TEXTURE_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        if !crate::texture::flags_title_written(desc.Flags.0 as u32) {
+            TARGET_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         HostTexture {
             texture,
             state: state.into(),
@@ -948,6 +984,7 @@ impl HostTexture {
             gpu_written: false.into(),
             heap_writable: false.into(),
             staging: std::sync::Mutex::new(None),
+            base_mip: 0,
             twin: std::sync::OnceLock::new(),
             flags: desc.Flags.0 as u32,
             bytes,
@@ -1051,6 +1088,17 @@ static USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0)
 static TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(windows)]
 static TEXTURE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static TARGET_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static CAPPED_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+pub(crate) fn capped_texture_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (CAPPED_TEXTURES[0].load(Relaxed), CAPPED_TEXTURES[1].load(Relaxed))
+}
 /// Title textures that found their memory's host texture made already.
 #[cfg(windows)]
 static SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1098,6 +1146,9 @@ impl Drop for HostTexture {
         }
         TEXTURES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         TEXTURE_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        if !crate::texture::flags_title_written(self.flags) {
+            TARGET_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         if *self.used.get_mut() {
             USED.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1425,8 +1476,17 @@ fn shared_texture(
     if PACKED_16.contains(&title_format) && d.flags & (RENDER_TARGET | UNORDERED) != 0 {
         d.format = target_format(title_format);
     }
-    let mut t = make_texture(&d, state, clear)?;
-    if PACKED_16.contains(&title_format) && d.format == RGBA8_UNORM {
+    let base_mip = capped_world_mip(&d);
+    let host_d = if base_mip > 0 { d.from_level(base_mip) } else { d };
+    let mut t = make_texture(&host_d, state, clear)?;
+    t.base_mip = base_mip;
+    if base_mip > 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        CAPPED_TEXTURES[0].fetch_add(1, Relaxed);
+        let full_est = t.bytes.saturating_mul(1u64 << (base_mip * 2).min(12));
+        CAPPED_TEXTURES[1].fetch_add(full_est.saturating_sub(t.bytes), Relaxed);
+    }
+    if PACKED_16.contains(&title_format) && host_d.format == RGBA8_UNORM {
         t.promoted_from = Some(title_format);
     }
     t.key = key;
@@ -1879,6 +1939,106 @@ pub(crate) fn evict_due() -> bool {
 /// time, the last one has run): gives up host textures fed from title memory
 /// that the title has not used for [`IDLE_MS`], and past [`BUDGET_HIGH`] of
 /// the card's budget the least recently used ones until [`BUDGET_LOW`].
+/// Whether `VICTORY_TEXTURE_PRESSURE_CAP=1` dynamically halves the world BC
+/// texture cap when macOS memory pressure is Warn/Critical or VRAM usage reaches >= 90%.
+#[cfg(windows)]
+fn pressure_cap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TEXTURE_PRESSURE_CAP").is_some_and(|v| v != "0");
+        if on {
+            tracing::info!("VICTORY_TEXTURE_PRESSURE_CAP=1: dynamic BC mip cap step-down under memory pressure");
+        }
+        on
+    })
+}
+
+#[cfg(windows)]
+fn under_texture_pressure() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    static LAST_SLOT: AtomicU64 = AtomicU64::new(0);
+    static LAST_VAL: AtomicBool = AtomicBool::new(false);
+    let slot = now_ms() / 250 + 1;
+    if LAST_SLOT.load(Relaxed) == slot {
+        return LAST_VAL.load(Relaxed);
+    }
+    LAST_SLOT.store(slot, Relaxed);
+    let kernel_warn = matches!(
+        crate::mac_pressure::now(),
+        Some(crate::mac_pressure::Pressure::Warn | crate::mac_pressure::Pressure::Critical)
+    );
+    let vram_high = crate::host::video_memory().is_some_and(|[(used, budget), _]| {
+        let b = budget_mb(budget);
+        b > 0.0 && used >= b * 0.90
+    });
+    let pressured = kernel_warn || vram_high;
+    LAST_VAL.store(pressured, Relaxed);
+    pressured
+}
+
+/// Whether 3D world render targets are allocated (`>= 280 MiB`). Before the 3D
+/// world starts (menus and loading screens), this is `false` so NO textures
+/// ever get mip-capped.
+#[cfg(windows)]
+fn world_targets_active() -> bool {
+    let active = TARGET_BYTES.load(std::sync::atomic::Ordering::Relaxed) >= (280 << 20);
+    if active {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!("world render targets active (>= 280 MiB): BC world texture mip cap engaged");
+        });
+    }
+    active
+}
+
+/// First mip level forced by `VICTORY_TEXTURE_MAX_DIM` / `VICTORY_TEXTURE_DROP_MIPS`
+/// for read-only BC-compressed power-of-two 2D world textures only (keeping mip 0 >= 4x4).
+#[cfg(windows)]
+fn capped_world_mip(desc: &ResourceDesc) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    let base_cap = crate::texture::max_dim();
+    let aux_cap = crate::texture::max_dim_aux();
+    let mut first = crate::texture::drop_mips();
+    if base_cap.is_none() && aux_cap.is_none() && first == 0 {
+        return 0;
+    }
+    let mips = mip_count(desc);
+    if desc.dimension != TEXTURE_2D
+        || desc.sample_count > 1
+        || desc.flags & USES != 0
+        || mips < 4
+        || desc.width < 4
+        || desc.height < 4
+        || !desc.width.is_power_of_two()
+        || !desc.height.is_power_of_two()
+        || !is_bc_format(desc.format)
+        || !world_targets_active()
+    {
+        return 0;
+    }
+    let mut cap = match (base_cap, if is_bc_aux_format(desc.format) { aux_cap } else { None }) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if pressure_cap_on() && under_texture_pressure() {
+        cap = cap.map(|c| (c / 2).max(128));
+    }
+    if let Some(cap) = cap {
+        let cap_mip = crate::texture::capped_first_mip(
+            desc.width.min(u64::from(u32::MAX)) as u32,
+            desc.height,
+            mips as usize,
+            cap,
+        ) as u32;
+        first = first.max(cap_mip);
+    }
+    first = first.min(mips.saturating_sub(1));
+    while first > 0 && ((desc.width >> first) < 4 || (u64::from(desc.height) >> first) < 4) {
+        first -= 1;
+    }
+    first
+}
+
 #[cfg(windows)]
 pub(crate) fn evict_unused() {
     use std::sync::atomic::Ordering::Relaxed;

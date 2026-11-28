@@ -869,6 +869,14 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
+            if crate::resource::host_copy(dst)
+                .zip(crate::resource::host_copy(src))
+                .is_some_and(|(tc, fc)| tc.base_mip != fc.base_mip)
+            {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::info!("skipping CopyResource between textures with different BC mip caps"));
+                return;
+            }
             if crate::texture::title_written(&from) {
                 crate::texture::upload(list, src, &from);
             }
@@ -936,6 +944,14 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
+        if crate::resource::host_copy(dst.resource).is_some_and(|c| c.base_mip > 0)
+            || (src.kind != FOOTPRINT
+                && crate::resource::host_copy(src.resource).is_some_and(|c| c.base_mip > 0))
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!("skipping CopyTextureRegion involving a BC mip-capped texture"));
+            return;
+        }
         let mut from = src;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]

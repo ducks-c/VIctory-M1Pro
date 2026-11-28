@@ -17,7 +17,7 @@
 //! (`crate::bindless`).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -135,7 +135,90 @@ pub(crate) struct Shadow {
     /// rule (`crate::alias_physical::copy_made`): its pages are reached
     /// through a copy while it lives, so no view reaches their heap tiles.
     copied: std::sync::OnceLock<crate::alias_physical::CopyHold>,
+    /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
+    /// 0 unknown, 1 no, 2 yes.
+    wc: AtomicU8,
 }
+
+/// Title memory the title asked for write-combined (protection bit `0x400`):
+/// ranges `[start, end)` the CPU writes and does not read (`VICTORY_WC_NO_BACK=1`).
+static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The title allocated `[at, at + len)` with console protection `0x400`
+/// (write-combined).
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = (at as u64).saturating_add(len as u64);
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    if !all.iter().any(|&(from, to)| from <= at as u64 && end <= to) {
+        if all.len() < 16 {
+            tracing::info!(
+                start = format_args!("{at:#x}"),
+                len,
+                "write-combined title region noted (VICTORY_WC_NO_BACK)"
+            );
+        }
+        all.push((at as u64, end));
+    }
+}
+
+/// The title freed write-combined memory (`len == 0`: reservation at `at`).
+pub fn title_memory_write_combined_freed(at: usize, len: usize) {
+    let (at, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(from, to)| {
+        if len == 0 {
+            from != at
+        } else {
+            to <= at || from >= end
+        }
+    });
+}
+
+fn is_write_combined(start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    all.iter().any(|&(from, to)| from <= start && end <= to)
+}
+
+/// Whether shader writes into copies of write-combined title memory
+/// (`VICTORY_WC_NO_BACK=1`, `>= VICTORY_WC_NO_BACK_MIN_KB` KiB) stay on the
+/// host without CPU copy-back (ported from `advantyx/VIctyx` `69b3f09` +
+/// `7086565`).
+fn wc_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                min_kb = wc_no_back_min() / 1024,
+                "VICTORY_WC_NO_BACK=1: skipping GPU->CPU copy-back on write-combined copies >= min_kb"
+            );
+        }
+        on
+    })
+}
+
+/// Minimum shadow length (in bytes) whose shader writes [`wc_no_back`] leaves
+/// on the host (`VICTORY_WC_NO_BACK_MIN_KB`, default `0`: all).
+fn wc_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_WC_NO_BACK_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1024)
+    })
+}
+
+/// Declared bytes (`[0]`) and marked pages (`[1]`) skipped by [`wc_no_back`]
+/// since the last frame line.
+pub(crate) static WC_LEFT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A 16-byte-element host copy of a three-channel 32-bit buffer view. D3DMetal
 /// reads R32G32B32 typed SRVs as R32G32; an R32G32B32A32 view over this copy
@@ -544,6 +627,14 @@ impl Shadow {
             crate::alias::noted(to - from, marked, false);
             return 0;
         }
+        if self.skip_wc_copy_back() {
+            WC_LEFT[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+            if self.has_widened.load(Ordering::Acquire) {
+                let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+                self.refresh_widened(from, to);
+            }
+            return 0;
+        }
         let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
         // The normal shadow holds the GPU's bytes even when title memory
         // already matches or cannot be written; widened views still need them.
@@ -656,6 +747,7 @@ impl Shadow {
             reach: None,
             verify: crate::alias_verify::Attached::default(),
             copied: std::sync::OnceLock::new(),
+            wc: AtomicU8::new(0),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
@@ -695,6 +787,7 @@ impl Shadow {
             reach: None,
             verify: crate::alias_verify::Attached::default(),
             copied: std::sync::OnceLock::new(),
+            wc: AtomicU8::new(0),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
@@ -752,6 +845,7 @@ impl Shadow {
             reach: Some(reach),
             verify: crate::alias_verify::Attached::default(),
             copied: std::sync::OnceLock::new(),
+            wc: AtomicU8::new(0),
         });
         if let Some(base) = marks {
             self::marks().owners.insert(base, Arc::downgrade(&shadow));
@@ -850,6 +944,32 @@ impl Shadow {
         self.marks.is_some()
     }
 
+    fn write_combined(&self) -> bool {
+        match self.wc.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let wc = is_write_combined(self.start, self.len);
+                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
+                if wc {
+                    static LOGGED: AtomicU64 = AtomicU64::new(0);
+                    if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::info!(
+                            start = format_args!("{:#x}", self.start),
+                            len = format_args!("{:#x}", self.len),
+                            "write-combined shadow eligible for VICTORY_WC_NO_BACK"
+                        );
+                    }
+                }
+                wc
+            }
+        }
+    }
+
+    pub(crate) fn skip_wc_copy_back(&self) -> bool {
+        !self.aliased && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined()
+    }
+
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
     fn inside(&self, address: usize, len: usize) -> (usize, usize) {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -906,6 +1026,9 @@ impl Shadow {
             return;
         }
         hold_pending(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()), (address, address + len), by);
+        if self.skip_wc_copy_back() {
+            return;
+        }
         if marked && let Some(t) = &self.tracked {
             t.arm(address, address + len);
             // mac (`VICTORY_NMT_PAGES=copies|views`): a page its take left open
@@ -1055,6 +1178,27 @@ impl Shadow {
                 }
                 let marked = crate::watch::notify_written(start + from, to - from);
                 crate::alias::noted(to - from, marked, !back);
+            }
+            return 0;
+        }
+        if self.skip_wc_copy_back() {
+            let declared = release_pending(
+                &mut self.pending.lock().unwrap_or_else(|e| e.into_inner()),
+                (address, address + len),
+            );
+            if declared && crate::host::relay::verifying() {
+                crate::host::relay::verify_released(std::ptr::from_ref(self) as usize, address, address + len);
+            }
+            let (from, to) = self.inside(address, len);
+            let start = self.start as usize;
+            if from < to {
+                if self.has_widened.load(Ordering::Acquire) {
+                    let _source = self.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+                    self.refresh_widened(start + from, start + to);
+                }
+                if back {
+                    WC_LEFT[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+                }
             }
             return 0;
         }
@@ -2438,8 +2582,18 @@ pub(super) fn format_marked_back_line(
 pub(crate) fn marked_back_line(frames: f64) -> String {
     let vals =
         MARKED_BACK.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    let [wc_decl, wc_pages] =
+        WC_LEFT.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    let wc = if wc_no_back() || wc_decl + wc_pages > 0.0 {
+        format!(
+            "; write-combined skipped: {:.1} MB declared, {wc_pages:.0} marked pages (VICTORY_WC_NO_BACK)",
+            wc_decl / 1e6,
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{}{}",
+        "{}{}{wc}",
         format_marked_back_line(vals, crate::mac_switches::copy_back_spans()),
         // mac: with `VICTORY_COPY_BACK_RACE_COUNT=1` only (else empty).
         crate::copy_back_race::line(frames)
@@ -2542,6 +2696,23 @@ pub(crate) fn take_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withhe
         list.sort_unstable();
         list.dedup();
     }
+    by_copy.retain(|(copy, list)| {
+        if copy.skip_wc_copy_back() {
+            WC_LEFT[1].fetch_add(list.len() as u64, Ordering::Relaxed);
+            if copy.has_widened.load(Ordering::Acquire) {
+                let _source = copy.widened_source.lock().unwrap_or_else(|e| e.into_inner());
+                let (start, end) = (copy.start as usize, (copy.start + copy.len) as usize);
+                for &page in list {
+                    let (from, to) = (page.max(start), (page + PAGE).min(end));
+                    if from < to {
+                        copy.refresh_widened(from, to);
+                    }
+                }
+            }
+            return false;
+        }
+        true
+    });
     by_copy
 }
 

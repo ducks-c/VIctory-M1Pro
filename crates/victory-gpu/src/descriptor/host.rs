@@ -2424,6 +2424,47 @@ fn make_marked(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Option<Kept>, O
     (kept, MARK.with(std::cell::Cell::take))
 }
 
+/// Remaps SRV mip bounds from console mip indices to host mip indices when the
+/// host texture was capped at `shift` (`VICTORY_TEXTURE_MAX_DIM`).
+fn shift_srv_mips(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, shift: u32, host_mips: u32) {
+    let adjust = |most: &mut u32, levels: &mut u32, clamp: &mut f32| {
+        let old_most = *most;
+        let old_levels = *levels;
+        let new_most = old_most.saturating_sub(shift).min(host_mips - 1);
+        let new_levels = if old_levels == u32::MAX {
+            u32::MAX
+        } else {
+            let new_end = old_most.saturating_add(old_levels).saturating_sub(shift).min(host_mips);
+            new_end.saturating_sub(new_most).max(1).min(host_mips - new_most)
+        };
+        *most = new_most;
+        *levels = new_levels;
+        *clamp = (*clamp - shift as f32).max(0.0);
+    };
+    // SAFETY: union member matches `desc.ViewDimension`.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let v = &mut desc.Anonymous.Texture2D;
+                adjust(&mut v.MostDetailedMip, &mut v.MipLevels, &mut v.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let v = &mut desc.Anonymous.Texture2DArray;
+                adjust(&mut v.MostDetailedMip, &mut v.MipLevels, &mut v.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let v = &mut desc.Anonymous.TextureCube;
+                adjust(&mut v.MostDetailedMip, &mut v.MipLevels, &mut v.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let v = &mut desc.Anonymous.TextureCubeArray;
+                adjust(&mut v.MostDetailedMip, &mut v.MipLevels, &mut v.ResourceMinLODClamp);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Whether the host can make a shader (or unordered access) view of
 /// `texture` in `format` (none: the texture's own). The console allows any
 /// view; the host refuses (and removes the device for) views without the
@@ -2608,6 +2649,13 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 }
                 if !fits(&copy, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
+                }
+                if copy.base_mip > 0
+                    && let Some(desc) = desc.as_mut()
+                {
+                    // SAFETY: a live resource.
+                    let host_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels).max(1);
+                    shift_srv_mips(desc, copy.base_mip, host_mips);
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {

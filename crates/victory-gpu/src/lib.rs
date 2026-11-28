@@ -245,6 +245,8 @@ pub use alias::{PhysicalHeap, physical_heap};
 #[cfg(windows)]
 pub use host::{MeshSupport, host_mesh_support, on_failure};
 #[cfg(windows)]
+pub use shadow::{title_memory_write_combined, title_memory_write_combined_freed};
+#[cfg(windows)]
 pub use physical_runs::{mapped as physical_mapped, unmapped as physical_unmapped};
 // mac: stage 2's counts (`notes/alias-physical-design.md`, I0).
 #[cfg(windows)]
