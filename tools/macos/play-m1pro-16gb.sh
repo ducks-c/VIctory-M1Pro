@@ -1,0 +1,97 @@
+#!/bin/sh
+# Tuned for Apple M1 Pro (16 GB unified RAM) running Xbox Series S profile
+# (--console series-s) at 1920x1080 (Run 24 verified configuration).
+#
+# Usage:
+#   VICTORY_GAME_EXE="/path/to/game_scarlett_master.exe" ./tools/macos/play-m1pro-16gb.sh [extra victory args]
+#   ./tools/macos/play-m1pro-16gb.sh /path/to/game_scarlett_master.exe [extra victory args]
+set -e
+
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+
+d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
+
+if [ -z "${VICTORY_GAME_EXE:-}" ]; then
+    if [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
+        VICTORY_GAME_EXE="$1"
+        shift
+    else
+        echo "Usage: VICTORY_GAME_EXE=/path/to/game_scarlett_master.exe $0 [extra victory args]" >&2
+        echo "   or: $0 /path/to/game_scarlett_master.exe [extra victory args]" >&2
+        exit 1
+    fi
+fi
+
+# Display & visuals (0.00% crushed blacks, Plane 0 + Plane 1 UI, crisp cutscene bars)
+d VICTORY_OUTPUT 1920x1080
+d VICTORY_RENDER_SCALE 0.5
+d VICTORY_AMBIENT_FLOOR 0.45
+d VICTORY_AMBIENT_SKY 0.36,0.01,0.4
+d VICTORY_METAL_BC_CASTS 1
+d VICTORY_ALPHA_LIGHT 0
+d VICTORY_NO_DEPTH_WRITE edc1cad8ffb79bc9
+d VICTORY_EXPOSURE_REALTIME 1
+# Skip far-reflection pass 6d7fe7745ab9c6d8 + VIctory-LITE slow compute hashes (02384a60fda6f2d0, 731a39171b568298)
+d VICTORY_SKIP_PIPELINES 6d7fe7745ab9c6d8,02384a60fda6f2d0,731a39171b568298
+# Skip no-BVH ray resolve, screen-probe ray activate, shadow rays & BVH mesh skinning
+d VICTORY_RAY_SKIP resolve,activate,shadow,skin
+# Plane 0 (3D scene) CAS sharpening & dynamic anisotropy cap (UI overlay stays crisp native)
+d VICTORY_SHARPEN 0.55
+d VICTORY_MAX_ANISO 4
+
+# 16 GB unified memory stability & copy-back savings
+d VICTORY_ALIAS_BUFFERS 0
+d VICTORY_VIEW_INLINE all
+d VICTORY_GPU_BUDGET_MB 5500
+d VICTORY_RAM_LOW 0.20
+d VICTORY_RAM_FREE 0.25
+d VICTORY_RELEASE_COPIES 1
+d VICTORY_PLACED_NORMAL 1
+d VICTORY_DSTORAGE_RAM_ACCOUNTING 1
+d VICTORY_WC_NO_BACK 1
+d VICTORY_WC_NO_BACK_MIN_KB 1024
+d VICTORY_PRELUDE_POOL 1
+d VICTORY_TEXTURE_MAX_DIM 512
+d VICTORY_TEXTURE_MAX_DIM_AUX 256
+d VICTORY_TEXTURE_PRESSURE_CAP 1
+d VICTORY_NO_HANG_WATCHDOG 1
+
+# Wine Mach semaphore sync instead of wineserver IPC (WINEMSYNC=0 to disable)
+d WINEMSYNC 1
+
+# CPU prep, batching, barrier coalescing & single-flight overlap
+d VICTORY_SLOT_STEPS batch
+d VICTORY_HEAP_SYNC_FAST 1
+d VICTORY_TABLE_MEMO 1
+d VICTORY_DISPATCH_BATCH 1
+d VICTORY_JOIN_BARRIERS 1
+d VICTORY_FLIGHTS 1
+d VICTORY_LANDER 0
+d VICTORY_DSTORAGE_ORDER 1
+
+# Exact Apple-GPU shader speedups (F16_HOST stays off)
+d VICTORY_ATOMIC_RACY 1
+d VICTORY_FAST_MATH 1
+d VICTORY_FAST_FLUSH 1
+d VICTORY_HALVES_FAST_FIRST 1
+d VICTORY_QUAD_SWAP 1
+d VICTORY_SHADER_CLEAN 1
+
+# Safe macOS / GPU protections
+d VICTORY_FREE_LOCKS 1
+d VICTORY_TWIN_CLEAR_SKIP 1
+d VICTORY_WIDENED_COPY_SOURCE 1
+
+# Split 256-bit stores into 128-bit halves so Rosetta fault tracking does not hit EmulateForward crashes.
+if [ -z "${VICTORY_PATCH_WIDE+x}" ] && [ -f "$REPO_ROOT/wide-sites.txt" ]; then
+    export VICTORY_PATCH_WIDE="$REPO_ROOT/wide-sites.txt"
+fi
+
+# Auto-advance start screens cleanly; stops automatically before the world loads.
+d VICTORY_KEYS "menu:Enter"
+
+(sysctl vm.swapusage && memory_pressure | tail -n 1) || true
+
+exec "$REPO_ROOT/tools/macos/play-main-mac.sh" \
+    "$VICTORY_GAME_EXE" \
+    --console series-s "$@"
