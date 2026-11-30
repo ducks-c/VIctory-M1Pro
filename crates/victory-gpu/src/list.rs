@@ -2022,8 +2022,9 @@ fn count_dispatch() {
 extern "system" fn dispatch(_: This) {
     count_dispatch();
 }
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Added to by every title thread (`crate::read_mostly::Counter`).
+static DRAWS: crate::read_mostly::Counter = crate::read_mostly::Counter::new();
+static DISPATCHES: crate::read_mostly::Counter = crate::read_mostly::Counter::new();
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.

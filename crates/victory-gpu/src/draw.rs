@@ -166,7 +166,8 @@ pub(crate) fn take_root_view_slots() -> u64 {
 static ROOT_VIEW_SLOTS: AtomicU64 = AtomicU64::new(0);
 
 /// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// Added to by every title thread (`crate::read_mostly::Counter`).
+static DRAWN: crate::read_mostly::Counter = crate::read_mostly::Counter::new();
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
@@ -189,7 +190,8 @@ pub(crate) fn take_frame() -> Vec<String> {
 pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Added to by every title thread (`crate::read_mostly::Counter`).
+static DROPPED: crate::read_mostly::Counter = crate::read_mostly::Counter::new();
 
 /// mac: why each of [`DROPPED`] was not run.
 #[derive(Clone, Copy)]
@@ -265,7 +267,8 @@ fn not_run(why: &'static str) {
 }
 
 /// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+/// Added to by every title thread (`crate::read_mostly::Counter`).
+static DISPATCHED: crate::read_mostly::Counter = crate::read_mostly::Counter::new();
 
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
@@ -2593,7 +2596,7 @@ impl State {
         // signature is cached.
         unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                &*signature,
                 max,
                 &clamped,
                 clamped_at,
@@ -2630,7 +2633,38 @@ impl State {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+fn host_signature(
+    kind: u32,
+    stride: u32,
+) -> Option<std::mem::ManuallyDrop<ID3D12CommandSignature>> {
+    // Each thread keeps the few it was given (every indirect execution of
+    // every title thread asked the global lock and took a reference on the
+    // shared object); the answer takes no reference of its own: `MADE`
+    // keeps them all for good.
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<((u32, u32), usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let borrowed = |raw: usize| {
+        // SAFETY: a signature `MADE` holds until the process ends.
+        std::mem::ManuallyDrop::new(unsafe {
+            ID3D12CommandSignature::from_raw(raw as *mut std::ffi::c_void)
+        })
+    };
+    if let Some(raw) = SEEN.with_borrow(|seen| {
+        seen.iter()
+            .find(|(k, _)| *k == (kind, stride))
+            .map(|&(_, raw)| raw)
+    }) {
+        return Some(borrowed(raw));
+    }
+    let made = made_signature(kind, stride)?;
+    let raw = made.as_raw() as usize;
+    SEEN.with_borrow_mut(|seen| seen.push(((kind, stride), raw)));
+    Some(borrowed(raw))
+}
+
+/// [`host_signature`] from the shared table, made once.
+fn made_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
