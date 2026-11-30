@@ -645,7 +645,7 @@ pub(crate) fn record_upload(
 ) -> Option<D3D12_RESOURCE_BARRIER> {
     if let Some(b) = list.move_texture(copy, COPY_DEST) {
         // SAFETY: an open list; the barrier names a live texture.
-        unsafe { list.list.ResourceBarrier(&[b]) };
+        unsafe { list.list.barriers(&[b]) };
     }
     record_copies(list, copy, staging, (buffer, *at), subresources);
     list.move_texture(copy, SHADER_RESOURCE)
@@ -693,7 +693,7 @@ pub(crate) fn record_upload_from(
             D3D12_RESOURCE_STATES(dest as i32),
         );
         // SAFETY: an open list; the barrier names a live texture.
-        unsafe { list.list.ResourceBarrier(&[to]) };
+        unsafe { list.list.barriers(&[to]) };
     }
     record_copies(list, copy, staging, (buffer, *at), subresources);
     if moves {
@@ -703,7 +703,7 @@ pub(crate) fn record_upload_from(
             D3D12_RESOURCE_STATES(state as i32),
         );
         // SAFETY: as above.
-        unsafe { list.list.ResourceBarrier(&[back]) };
+        unsafe { list.list.barriers(&[back]) };
     }
     list.holds_in(copy, state);
 }

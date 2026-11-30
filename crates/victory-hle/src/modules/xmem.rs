@@ -67,6 +67,8 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// Upper bound of the by-address directory's reach (128 GiB).
+const TITLE_TOP_BITS: u32 = 37;
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -101,7 +103,6 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
-    let asked = protect;
     let (lowest, highest) = address_range(flags);
     // mac: the protection as the title asked, before the console bits go.
     let asked = protect;

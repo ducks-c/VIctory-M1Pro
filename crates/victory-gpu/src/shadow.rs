@@ -26,15 +26,36 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 fn merge_writeback(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
-    let mut changed = 0;
-    for ((title_byte, host_byte), old_byte) in title.iter_mut().zip(host).zip(old) {
-        let mask = 0u8.wrapping_sub(u8::from(*host_byte != *old_byte));
-        let delta = (*title_byte ^ *host_byte) & mask;
-        *title_byte ^= delta;
-        *host_byte = *title_byte;
-        changed |= delta;
+    let len = title.len().min(host.len()).min(old.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i + 8 <= len {
+        let h = u64::from_ne_bytes(host[i..i + 8].try_into().unwrap());
+        let o = u64::from_ne_bytes(old[i..i + 8].try_into().unwrap());
+        if h == o {
+            let t = u64::from_ne_bytes(title[i..i + 8].try_into().unwrap());
+            if h != t {
+                host[i..i + 8].copy_from_slice(&t.to_ne_bytes());
+            }
+        } else {
+            for k in i..i + 8 {
+                let mask = 0u8.wrapping_sub(u8::from(host[k] != old[k]));
+                let delta = (title[k] ^ host[k]) & mask;
+                title[k] ^= delta;
+                host[k] = title[k];
+                changed |= delta != 0;
+            }
+        }
+        i += 8;
     }
-    changed != 0
+    for k in i..len {
+        let mask = 0u8.wrapping_sub(u8::from(host[k] != old[k]));
+        let delta = (title[k] ^ host[k]) & mask;
+        title[k] ^= delta;
+        host[k] = title[k];
+        changed |= delta != 0;
+    }
+    changed
 }
 
 #[test]
@@ -412,14 +433,25 @@ pub(crate) fn snapshot_line(frames: f64) -> String {
     )
 }
 
+/// Optional snapshot pool limit (`VICTORY_SNAPSHOT_POOL_MB`, from `vix0e0e/VIctory-LITE` `be4eeeb`).
+fn snapshot_pool_bytes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(POOL_BYTES, |mb| mb.min(4096) << 20)
+    })
+}
+
 /// Returns a snapshot buffer to the pool, which keeps the largest up to
-/// [`POOL_BYTES`] in all: a world submission snapshots several copies, and
+/// [`snapshot_pool_bytes`] in all: a world submission snapshots several copies, and
 /// fresh buffers cost a page fault per 4 KiB touched (millions per frame).
 /// What no snapshot used for a while goes at the present ([`trim_pool`]).
 pub(crate) fn give_back(v: Vec<u8>) {
     let now = std::time::Instant::now();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.give(v, now, POOL_BYTES);
+    pool.give(v, now, snapshot_pool_bytes());
 }
 
 /// At each present: frees the largest pooled buffer no snapshot took lately

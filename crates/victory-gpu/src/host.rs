@@ -73,6 +73,7 @@ pub(crate) mod lander;
 pub(crate) mod relay;
 // mac (`VICTORY_LANDER=2`): the present's copy sent behind the flights.
 pub(crate) mod present_ahead;
+pub(crate) mod rec;
 // mac: `VICTORY_COALESCE_PIECES` (VIctory-macOS #419).
 pub(crate) mod joined;
 // mac: `VICTORY_WIDENED_IN_PLACE` (VIctory-macOS #520).
@@ -1255,7 +1256,7 @@ enum WidenedEvent {
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: rec::Rec,
     pub(crate) depth_bounds: Option<ID3D12GraphicsCommandList1>,
     /// mac (`VICTORY_TABLE_MEMO`, from VIctory-macOS #462): changed, to a
     /// value no list had, whenever a texture's state in the list or a depth
@@ -1877,7 +1878,7 @@ impl Host {
             Ok(HostList {
                 allocator,
                 depth_bounds: self.depth_bounds_supported.then(|| list.cast()).transpose()?,
-                list,
+                list: rec::Rec::new(list),
                 epoch: next_epoch().into(),
                 deferred_epoch: next_epoch().into(),
                 deferred: Mutex::default(),
@@ -3444,7 +3445,7 @@ impl HostList {
                 }),
             )
         };
-        let (pointers, name) = (identities(&self.list), list_name(self.id));
+        let (pointers, name) = (identities(&*self.list), list_name(self.id));
         node_is_list(pointer, wide.as_deref(), &pointers, &name)
             || node_is_list(None, ansi.as_deref(), &pointers, &name)
     }
@@ -6432,6 +6433,7 @@ impl Meter {
                  ab = crate::ab::label().map_or(String::new(), |side| format!("; ab={side}"))
             );
             unwaited::log(report_frames);
+            rec::line(report_frames);
             // mac: the serial path's parts and waits, always.
             crate::serial_clocks::log(report_frames);
             // mac: `VICTORY_LANDER` (nothing without it).
