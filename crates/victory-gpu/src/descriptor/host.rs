@@ -1476,6 +1476,17 @@ impl HostHeap {
         {
             return Some(view);
         }
+        // No view there (never written, another kind of record, or the view
+        // of a resource the title released) over a slot already made empty:
+        // the lock below would find nothing to read and nothing to change.
+        // Tables reach such slots at every draw, and that lock is the
+        // heap's one (`VICTORY_LIST_FAST`).
+        if crate::list_copies::on()
+            && self.made.peek(index) == Some(0)
+            && (tag != VIEW_TAG || view_at(i, generation).is_none())
+        {
+            return None;
+        }
         let mut made = self.made.lock(index);
         // A second recorder may have replaced the slot while this thread waited.
         // SAFETY: the caller holds the heap alive until the update completes.
