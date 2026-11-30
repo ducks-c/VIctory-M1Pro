@@ -958,9 +958,10 @@ struct Views {
 
 /// Read by every view written and every slot a draw binds, on the
 /// title's threads at once; written when a view is first seen or its
-/// resource released. mac: taken through [`views_read`] and
-/// [`views_write`], which count the waits for it.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+/// resource released.
+/// Its read lock costs every reading thread a line of its own, not one
+/// they all write (`crate::read_mostly`).
+static VIEWS: crate::read_mostly::ReadMostly<Views> = crate::read_mostly::ReadMostly::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -984,36 +985,14 @@ fn meter(at: usize, n: u64) {
     VIEWS_METER[at].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// [`VIEWS`] shared; a wait for it is counted.
-fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    use std::sync::TryLockError;
-    match VIEWS.try_read() {
-        Ok(views) => views,
-        Err(TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            let began = std::time::Instant::now();
-            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-            meter(READ_WAITS, 1);
-            meter(READ_WAITS + 1, began.elapsed().as_nanos() as u64);
-            views
-        }
-    }
+/// [`VIEWS`] shared (per-thread reader slots, `crate::read_mostly`).
+fn views_read() -> crate::read_mostly::ReadGuard<'static, Views> {
+    VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// [`VIEWS`] alone; a wait for it is counted.
-fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    use std::sync::TryLockError;
-    match VIEWS.try_write() {
-        Ok(views) => views,
-        Err(TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            let began = std::time::Instant::now();
-            let views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
-            meter(WRITE_WAITS, 1);
-            meter(WRITE_WAITS + 1, began.elapsed().as_nanos() as u64);
-            views
-        }
-    }
+/// [`VIEWS`] alone.
+fn views_write() -> crate::read_mostly::WriteGuard<'static, Views> {
+    VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// mac: with the frame line (`frames` since the last one): the view table's
