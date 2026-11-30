@@ -21,6 +21,8 @@ use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source, USER
 use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
 mod barriers;
+#[path = "barrier_uav.rs"]
+mod barrier_uav;
 mod atomics;
 mod buffer;
 mod bvh;
@@ -445,8 +447,11 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
+    /// The program writes UAVs: synthetic barriers fence them too.
     writes_uavs: bool,
+    /// Emitted `(block, inst)` `s_barrier` sites reachable from a UAV store or
+    /// atomic without an intervening barrier (`barrier_uav`).
+    barrier_uav: HashSet<(usize, usize)>,
     /// [`Lowered::heap`], [`Lowered::heap_writes`].
     heap: [bool; 2],
     /// Any UAV handle (root, table, or heap-direct) created by the program.
@@ -1055,6 +1060,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
+            barrier_uav: barrier_uav::barrier_needs_uav_fence(p, &no_barrier),
             heap: [false; 2],
             uav_handle: false,
             has_discard: false,
@@ -4212,14 +4218,19 @@ impl<'a> Lower<'a> {
     }
 
     /// Thread-group sync with a shared-memory fence, and a UAV fence when
-    /// the program writes UAVs (the waits before an s_barrier make those
-    /// writes visible on the console).
-    fn group_barrier(&mut self) {
-        let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+    /// `uav_fence` is set.
+    fn group_barrier_mode(&mut self, uav_fence: bool) {
+        let mode = if uav_fence { 1 | 2 | 8 } else { 1 | 8 };
         let mode = self.s.m.i32(mode);
         let void = self.s.t.void;
         self.s
             .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// Thread-group sync with a shared-memory fence, and a UAV fence when
+    /// the program writes UAVs (used for synthesized barriers).
+    fn group_barrier(&mut self) {
+        self.group_barrier_mode(self.writes_uavs);
     }
 
     // ---- instructions ----
@@ -4254,7 +4265,11 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
-                self.group_barrier();
+                // Fence UAVs only when a UAV store/atomic can reach this `s_barrier`
+                // without an intervening barrier (`barrier_uav`), or when `halves_order`
+                // requests UAV fencing across 32-lane halves.
+                let uav = self.barrier_uav.contains(&(b, i)) || self.x.mac.halves_order;
+                self.group_barrier_mode(uav);
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),

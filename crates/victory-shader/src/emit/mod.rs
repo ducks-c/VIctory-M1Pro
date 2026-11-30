@@ -1171,7 +1171,9 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let programs = crate::native_programs(dxil.data)?;
+    let geometry_only = !programs.is_empty() && programs.iter().all(|p| p.stage == HwStage::Gs);
+    let native = programs
         .into_iter()
         .find(|p| {
             matches!(
@@ -1181,7 +1183,11 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: if geometry_only {
+                "translation of a native geometry shader"
+            } else {
+                "a container without a vertex, pixel, compute or mesh program"
+            },
         })?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').

@@ -142,7 +142,9 @@ fn note_kind(p: &Arc<Pending>, kind: Kind) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((Arc::downgrade(p), kind));
-    make::begin(p);
+    if on() {
+        make::begin(p);
+    }
 }
 
 /// A compute pipeline's form for dispatches counted in threads, and its

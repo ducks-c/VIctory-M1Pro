@@ -984,6 +984,15 @@ fn hand_out(
     let builder = !code.is_empty() && builder::created_by_builder(code);
     #[cfg(not(windows))]
     let _ = code;
+    #[cfg(windows)]
+    let ambient = crate::ambient::role(shaders.iter().map(|s| s.hash.as_str()));
+    // Never a program the stand-in works after (it would not run).
+    #[cfg(windows)]
+    let ray_pass = if ambient == 0 {
+        crate::ray_skip::kind(shaders.iter().map(|s| s.hash.as_str()))
+    } else {
+        0
+    };
     // Mac (`VICTORY_BVH_BUILDER=1`): a builder compute pipeline runs from
     // forms of its own (`builder::forms`); otherwise from the shared shaders.
     #[cfg(windows)]
@@ -993,10 +1002,21 @@ fn hand_out(
     #[cfg(windows)]
     let (host, threads) = match forms {
         Some(f) => (f.plain, Some(f.threads)),
-        None => (
-            Arc::new(make::Pending::new(shaders.clone(), graphics, skip_hashes())),
-            None,
-        ),
+        None => {
+            let pending = make::Pending::new(shaders.clone(), graphics, skip_hashes());
+            let omission = make::compile_omission(
+                builder,
+                ambient,
+                ray_pass,
+                builder::on(),
+                crate::ab::names("VICTORY_RAY_SKIP"),
+            );
+            let pending = match omission {
+                Some(omission) => pending.with_compile_omission(omission),
+                None => pending,
+            };
+            (Arc::new(pending), None)
+        }
     };
     #[cfg(windows)]
     make::early(&host);
@@ -1007,15 +1027,6 @@ fn hand_out(
             builder::note_threads(t);
         }
     }
-    #[cfg(windows)]
-    let ambient = crate::ambient::role(shaders.iter().map(|s| s.hash.as_str()));
-    // Never a program the stand-in works after (it would not run).
-    #[cfg(windows)]
-    let ray_pass = if ambient == 0 {
-        crate::ray_skip::kind(shaders.iter().map(|s| s.hash.as_str()))
-    } else {
-        0
-    };
     #[cfg(windows)]
     let alpha_light = crate::alpha_light::follows(shaders.iter().map(|s| s.hash.as_str()));
     let pipeline = Box::new(Pipeline {

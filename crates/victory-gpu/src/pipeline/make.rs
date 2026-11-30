@@ -41,6 +41,9 @@ pub(crate) struct Pending {
     now: AtomicBool,
     taken: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// A runtime policy that permanently omits this title pipeline before
+    /// any early or first-use queue can start it.
+    compile_omission: Option<CompileOmission>,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// Its shader named by `VICTORY_SKIP_PIPELINES`, if one is: it has no
@@ -51,6 +54,53 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompileOmission {
+    BuilderDisabled,
+    RayPassSkipped,
+}
+
+static LOGGED_COMPILE_OMISSION: AtomicU64 = AtomicU64::new(0);
+
+fn log_compile_omission(omission: CompileOmission) {
+    let bit = match omission {
+        CompileOmission::BuilderDisabled => 1,
+        CompileOmission::RayPassSkipped => 2,
+    };
+    if LOGGED_COMPILE_OMISSION.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!(reason = omission.label(), "runtime pipeline compile omission enabled");
+    }
+}
+
+impl CompileOmission {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BuilderDisabled => "BVH builder disabled",
+            Self::RayPassSkipped => "selected ray pass skipped while BVH builder disabled",
+        }
+    }
+}
+
+/// The ray skip is permanent only when the process-immutable builder switch
+/// is off and `VICTORY_AB` is not toggling `VICTORY_RAY_SKIP`.
+pub(crate) fn compile_omission(
+    builder_pipeline: bool,
+    ambient_role: u8,
+    ray_pass: u8,
+    builder_asked: bool,
+    ray_skip_ab: bool,
+) -> Option<CompileOmission> {
+    if builder_asked {
+        None
+    } else if builder_pipeline {
+        Some(CompileOmission::BuilderDisabled)
+    } else if !ray_skip_ab && ambient_role == 0 && (ray_pass & crate::ray_skip::on()) != 0 {
+        Some(CompileOmission::RayPassSkipped)
+    } else {
+        None
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -86,9 +136,19 @@ impl Pending {
             now: AtomicBool::new(false),
             taken: AtomicBool::new(false),
             made,
+            compile_omission: None,
             skipped_shader,
             used: AtomicBool::new(false),
         }
+    }
+
+    /// Marks this not-yet-published pipeline as permanently omitted before
+    /// any caller can queue it.
+    pub(crate) fn with_compile_omission(mut self, omission: CompileOmission) -> Self {
+        let _ = self.made.set(None);
+        self.compile_omission = Some(omission);
+        log_compile_omission(omission);
+        self
     }
 
     fn make(&self) {
@@ -205,6 +265,9 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.compile_omission.is_some() {
+        return None;
+    }
     // Listed for an early start in later runs from its first use, made or
     // not: one a run never got made is the one it should start early.
     if !p.used.swap(true, Ordering::Relaxed) {
@@ -221,7 +284,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 
 /// Starts making `p` now, without waiting for it.
 pub(crate) fn begin(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() {
+    if p.compile_omission.is_none() && !p.shaders.is_empty() {
         start(p, false);
     }
 }
@@ -235,6 +298,9 @@ pub(crate) fn state(p: &Pending) -> Option<bool> {
 /// Queues `p` for the workers: once, and once more ahead of the early
 /// starts if a draw waits for it (`now`) while it is still queued.
 fn start(p: &Arc<Pending>, now: bool) {
+    if p.compile_omission.is_some() {
+        return;
+    }
     if let Some(now) = enqueue(p, now) {
         queue(p.clone(), now);
     }
@@ -256,6 +322,9 @@ fn enqueue(p: &Pending, now: bool) -> Option<bool> {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
+    if p.compile_omission.is_some() {
+        return;
+    }
     super::library::note_created(&p.key);
     if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
