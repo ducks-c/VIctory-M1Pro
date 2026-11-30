@@ -893,6 +893,12 @@ struct Resource {
     /// given up by [`evict`]); `Some(None)`: the host refused it.
     #[cfg(windows)]
     host: std::sync::Mutex<Option<Option<std::sync::Arc<HostTexture>>>>,
+    /// Changed (to a value never used before, [`HOST_GENS`]) under `host`'s
+    /// lock whenever the host texture is made or given up: a list's copy of
+    /// [`Resource::host`]'s answer stands while it is the same
+    /// (`crate::host::HostList::host_copy`).
+    #[cfg(windows)]
+    host_gen: std::sync::atomic::AtomicU64,
     /// Whether this texture is currently registered in [`TEXTURES_AT`]
     /// (updated under that lock).
     #[cfg(windows)]
@@ -1283,6 +1289,26 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     resource(this).host()
 }
 
+/// Host texture generations: each change of a resource's host texture
+/// takes the next, so no two resources (one freed, another made at its
+/// address) share a value but the initial 0, under which no host texture
+/// was ever handed out.
+#[cfg(windows)]
+static HOST_GENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The generation of `this`'s host texture: the same while [`host_copy`]
+/// gives the same answer (read before asking it, it may be older than the
+/// answer, never newer).
+/// No resource (a null view's): 0, as for one never given a host texture.
+#[cfg(windows)]
+pub(crate) fn host_gen(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    resource(this)
+        .host_gen
+        .load(std::sync::atomic::Ordering::Acquire)
+}
 /// The host description of a title texture: the same, without the
 /// console's layout and flags, in a format the host takes for its use.
 #[cfg(windows)]
@@ -1794,7 +1820,20 @@ impl Resource {
         // finds changes (`crate::prep_cut`).
         crate::prep_cut::textures_changed();
         // A texture made meanwhile by another thread is the memory's too.
-        self.host.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(made).clone()
+        let mut guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(made);
+            self.host_changed();
+        }
+        guard.as_ref().and_then(|x| x.clone())
+    }
+
+    /// Its host texture was made or given up: called under `host`'s lock.
+    #[cfg(windows)]
+    fn host_changed(&self) {
+        use std::sync::atomic::Ordering;
+        self.host_gen
+            .store(HOST_GENS.fetch_add(1, Ordering::Relaxed), Ordering::Release);
     }
 
     fn data(&self) -> *mut u8 {
@@ -2533,6 +2572,7 @@ fn give_up(gone: &[Owned], frame: u64) -> (u64, u64) {
             let mut h = resource(r as This).host.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(&*h, Some(Some(x)) if std::sync::Arc::ptr_eq(x, t)) {
                 *h = None;
+                resource(r as This).host_changed();
                 // mac (`VICTORY_PREP_GATHER`, `crate::prep_cut`).
                 crate::prep_cut::textures_changed();
             }
@@ -2583,6 +2623,8 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: std::sync::Mutex::new(None),
+        #[cfg(windows)]
+        host_gen: std::sync::atomic::AtomicU64::new(0),
         #[cfg(windows)]
         listed: std::sync::atomic::AtomicBool::new(false),
         // The clear value names the format too: format, then color or

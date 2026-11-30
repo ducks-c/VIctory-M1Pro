@@ -2728,7 +2728,7 @@ fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
             if let Some(a) = crate::resource::alias_source(*resource as This) {
                 crate::texture::alias_copy(list, a, *resource as This);
             }
-            if let Some(t) = crate::resource::host_copy(*resource as This)
+            if let Some(t) = list.host_copy(*resource as This)
                 && t.title_written()
             {
                 crate::texture::upload(list, *resource as This, &t.texture);
