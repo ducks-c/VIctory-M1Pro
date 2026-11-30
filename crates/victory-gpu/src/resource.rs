@@ -1519,6 +1519,20 @@ fn shared_texture(
             map.retain(|_, w| w.strong_count() > 0);
         }
         map.insert(k, std::sync::Arc::downgrade(&t));
+        // Whether each title texture of the memory is still its memory's
+        // (`current`) may change: what `texture_at` remembered of them
+        // goes (under `MEMORY`, so a lookup after it sees the new texture).
+        let at = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+        for r in at
+            .get(&address)
+            .into_iter()
+            .flatten()
+            .map(|&r| resource(r as This))
+        {
+            if memory_key(address, &r.desc) == Some(k) {
+                r.host_changed();
+            }
+        }
     }
     Some(t)
 }
@@ -3032,10 +3046,18 @@ pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<u64> {
 /// written, and no change to the reflections reached the picture.
 /// shortcut: same start and shape only (as `alias_source`).
 #[cfg(windows)]
+fn placed_twin_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_TWIN"))
+}
+
+#[cfg(windows)]
 fn written_twin(address: u64, desc: &ResourceDesc) -> Option<This> {
     const WRITTEN: u32 = 0x7; // render target, depth, unordered access
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_TWIN")) || desc.layout != 0 {
+    if !placed_twin_enabled() || desc.layout != 0 {
+        return None;
+    }
+    if WRITTEN_AT[written_bucket(address)].load(std::sync::atomic::Ordering::Acquire) == 0 {
         return None;
     }
     let key = memory_key(address, desc)?;
@@ -3088,6 +3110,24 @@ pub(crate) fn desc_size(desc: &[u32; 14]) -> (u64, u32, u16, u32) {
     (d.width, d.height, d.mip_levels, d.format)
 }
 
+#[cfg(windows)]
+type PlacedSeen = std::collections::HashMap<
+    (u64, [u32; 14]),
+    (usize, u64),
+    std::hash::BuildHasherDefault<crate::list_copies::PtrHasher>,
+>;
+
+#[cfg(windows)]
+thread_local! {
+    /// [`texture_at`]'s answers on this thread, with the resource's host
+    /// texture generation read before it was found current. Resources in
+    /// [`PLACED_TEXTURES`] are never freed.
+    static PLACED_SEEN: std::cell::RefCell<PlacedSeen> = std::cell::RefCell::default();
+}
+
+#[cfg(windows)]
+const PLACED_SEEN_MAX: usize = 16384;
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -3096,24 +3136,51 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut desc = *desc;
     (desc[1], desc[13]) = (0, 0);
     let desc = &desc;
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if d.dimension == BUFFER {
+        return None;
+    }
+    // What this thread found here before, if the resource's host texture
+    // generation is the one read then: its host texture and its memory's
+    // stayed (`shared_texture` moves the generation of every resource of a
+    // memory whose host texture it replaces), so the lookup below would
+    // find it again, without the two global locks it takes.
+    let seen = crate::list_copies::on()
+        && (!placed_twin_enabled()
+            || d.layout != 0
+            || WRITTEN_AT[written_bucket(address)].load(std::sync::atomic::Ordering::Acquire) == 0);
+    if seen
+        && let Some(r) = PLACED_SEEN.with_borrow(|m| {
+            m.get(&(address, *desc))
+                .filter(|&&(r, generation)| host_gen(r as This) == generation)
+                .map(|&(r, _)| r)
+        })
     {
-        // SAFETY: 56 bytes in the description's layout.
-        let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-        if d.dimension != BUFFER
-            && let Some(twin) = written_twin(address, &d)
-        {
-            return Some(twin);
-        }
+        return Some(r as This);
+    }
+    if let Some(twin) = written_twin(address, &d) {
+        return Some(twin);
     }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // A resource whose memory's host texture was replaced since (one with
     // more uses) is made again, sharing the new one.
     // shortcut: the old one is kept (view heap slots made from it view its
     // host texture until the title rewrites them).
-    if let Some(&r) = map.get(&(address, *desc))
-        && current(r as This)
-    {
-        return Some(r as This);
+    if let Some(&r) = map.get(&(address, *desc)) {
+        // Read before `current` asks: a change after it moves it on.
+        let generation = host_gen(r as This);
+        if current(r as This) {
+            if seen {
+                PLACED_SEEN.with_borrow_mut(|m| {
+                    if m.len() >= PLACED_SEEN_MAX {
+                        m.clear();
+                    }
+                    m.insert((address, *desc), (r, generation));
+                });
+            }
+            return Some(r as This);
+        }
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
