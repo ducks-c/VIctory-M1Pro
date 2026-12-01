@@ -944,15 +944,41 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
-        if crate::resource::host_copy(dst.resource).is_some_and(|c| c.base_mip > 0)
-            || (src.kind != FOOTPRINT
-                && crate::resource::host_copy(src.resource).is_some_and(|c| c.base_mip > 0))
-        {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::info!("skipping CopyTextureRegion involving a BC mip-capped texture"));
-            return;
-        }
         let mut from = src;
+        let mut to_location = dst;
+        let dst_base = crate::resource::host_copy(dst.resource).map_or(0, |c| c.base_mip);
+        if dst.kind != FOOTPRINT && dst_base > 0 {
+            // SAFETY: a live host texture.
+            let d = unsafe { to.GetDesc() };
+            let host_mips = u32::from(d.MipLevels).max(1);
+            let title_mips = host_mips + dst_base;
+            let sub = to_location.footprint.offset as u32;
+            let (mip, slice) = (sub % title_mips, sub / title_mips);
+            if mip < dst_base {
+                static SKIPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    tracing::info!(
+                        dst_w = d.Width,
+                        dst_h = d.Height,
+                        fmt = d.Format.0,
+                        base_mip = dst_base,
+                        mip,
+                        src_kind = src.kind,
+                        x,
+                        y,
+                        "skipping CopyTextureRegion into dropped top mip of BC mip-capped texture"
+                    );
+                }
+                return;
+            }
+            let remapped = (mip - dst_base) + slice * host_mips;
+            to_location.footprint.offset =
+                (to_location.footprint.offset & !0xFFFF_FFFF) | u64::from(remapped);
+            static REMAPPED: std::sync::Once = std::sync::Once::new();
+            REMAPPED.call_once(|| {
+                tracing::info!("remapping CopyTextureRegion subresource into BC mip-capped texture");
+            });
+        }
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -981,6 +1007,33 @@ extern "system" fn copy_texture_region(
             let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
             };
+            let src_base = crate::resource::host_copy(src.resource).map_or(0, |c| c.base_mip);
+            if src_base > 0 {
+                // SAFETY: a live host texture.
+                let d = unsafe { texture.GetDesc() };
+                let host_mips = u32::from(d.MipLevels).max(1);
+                let title_mips = host_mips + src_base;
+                let sub = from.footprint.offset as u32;
+                let (mip, slice) = (sub % title_mips, sub / title_mips);
+                if mip < src_base {
+                    static SKIPPED: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        tracing::info!(
+                            src_w = d.Width,
+                            src_h = d.Height,
+                            fmt = d.Format.0,
+                            base_mip = src_base,
+                            mip,
+                            "skipping CopyTextureRegion from dropped top mip of BC mip-capped texture"
+                        );
+                    }
+                    return;
+                }
+                let remapped = (mip - src_base) + slice * host_mips;
+                from.footprint.offset =
+                    (from.footprint.offset & !0xFFFF_FFFF) | u64::from(remapped);
+            }
             if crate::texture::title_written(&texture) {
                 crate::texture::upload(list, src.resource, &texture);
             }
@@ -989,7 +1042,6 @@ extern "system" fn copy_texture_region(
         }
         ensure_state(list, dst.resource, COPY_DEST);
         crate::texture::host_writes(list, dst.resource);
-        let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]

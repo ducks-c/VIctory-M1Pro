@@ -2136,7 +2136,7 @@ pub(crate) fn evict_unused() {
         if used > BUDGET_HIGH * budget { ((used - BUDGET_LOW * budget) * 1e6) as u64 } else { 0 }
     });
     let t = since(C::EvictVideoNs, t);
-    let ram = ram_over();
+    let (ram, ram_urgent) = ram_over();
     since(C::EvictRamNs, t);
     // Free empty 64 MiB placed texture heaps first (retaining 1 spare heap when
     // not under pressure so normal allocations avoid churn, 0 under pressure).
@@ -2145,10 +2145,17 @@ pub(crate) fn evict_unused() {
     let pressure = over.max(ram_left);
     let now = now_ms();
     let last_whole = WHOLE_PASS_IN.load(Relaxed);
+    // Under kernel Warn-only pressure (not Critical, not over VRAM budget, and
+    // not below VICTORY_RAM_LOW), pace full texture walks to at most every 8
+    // frames so 16 GB unified memory avoids a 10-15 ms full walk every frame
+    // while still trimming empty heaps, releasing idle shadows, and stamping
+    // reads every frame.
+    let urgent = over > 0 || (ram_left > 0 && ram_urgent);
+    let cadence = if pressure > 0 && !urgent { evict_every().min(8) } else { evict_every() };
     let whole_due = paced
-        || pressure > 0
+        || urgent
         || last_whole == u64::MAX
-        || frame.saturating_sub(last_whole) >= evict_every();
+        || frame.saturating_sub(last_whole) >= cadence;
     if whole_due {
         WHOLE_PASS_IN.store(frame, Relaxed);
         if t.is_some() {
@@ -2270,12 +2277,13 @@ const RAM_LOW: f64 = 0.10;
 const RAM_FREE: f64 = 0.15;
 
 /// The bytes [`evict_unused`] gives up for the computer's free memory
-/// ([`RAM_LOW`]) or the macOS kernel's memory pressure
-/// ([`pressure_excess`]): none unless the card's memory is unified.
+/// ([`RAM_LOW`]) or the macOS kernel's memory pressure ([`pressure_excess`]),
+/// and whether that pressure is urgent (below `RAM_LOW` or kernel `Critical`,
+/// as opposed to kernel `Warn` alone): `(0, false)` unless unified memory.
 #[cfg(windows)]
-fn ram_over() -> u64 {
+fn ram_over() -> (u64, bool) {
     if !unified() {
-        return 0;
+        return (0, false);
     }
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data, its length set as the call asks.
@@ -2283,10 +2291,13 @@ fn ram_over() -> u64 {
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a valid out pointer.
     if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
-        return 0;
+        return (0, false);
     }
     let free = ram_excess(m.ullAvailPhys, m.ullTotalPhys, ram_marks());
-    free.max(pressure_excess(crate::mac_pressure::now(), m.ullTotalPhys))
+    let pressure = crate::mac_pressure::now();
+    let kernel = pressure_excess(pressure, m.ullTotalPhys);
+    let urgent = free > 0 || matches!(pressure, Some(crate::mac_pressure::Pressure::Critical));
+    (free.max(kernel), urgent)
 }
 
 /// The share of the computer's memory given up each presented frame while

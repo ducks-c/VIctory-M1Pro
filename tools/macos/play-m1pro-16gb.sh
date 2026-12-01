@@ -38,8 +38,8 @@ d VICTORY_EXPOSURE_REALTIME 1
 # and the fixed far-reflection pass (6d7fe7745ab9c6d8, fixed by VICTORY_HALVES_WHOLE_WAVE=1).
 d VICTORY_SKIP_PIPELINES ''
 # Skip no-BVH ray resolve (591 zero-group indirect dispatches/frame when BVH is held back),
-# screen-probe ray activate, shadow rays & BVH mesh skinning
-d VICTORY_RAY_SKIP resolve,activate,shadow,skin
+# screen-probe ray activate, shadow rays, BVH mesh skinning & CopyForBVH vertex copies
+d VICTORY_RAY_SKIP resolve,activate,shadow,skin,bvh_copy
 # Plane 0 (3D scene) CAS sharpening & dynamic anisotropy cap (UI overlay stays crisp native)
 d VICTORY_SHARPEN 0.55
 d VICTORY_MAX_ANISO 4
@@ -65,7 +65,8 @@ d VICTORY_WC_NO_BACK_MIN_KB 1024
 d VICTORY_PRELUDE_POOL 1
 d VICTORY_TEXTURE_MAX_DIM 512
 d VICTORY_TEXTURE_MAX_DIM_AUX 256
-d VICTORY_TEXTURE_PRESSURE_CAP 1
+# Keep BC mip cap deterministic (dynamic pressure halving caused 512x512 character/tattoo CopyTextureRegion mismatches)
+d VICTORY_TEXTURE_PRESSURE_CAP 0
 d VICTORY_NO_HANG_WATCHDOG 1
 
 # Wine Mach semaphore sync instead of wineserver IPC (WINEMSYNC=0 to disable)
@@ -74,7 +75,9 @@ d WINEMSYNC 1
 # system allocator verified bright in Runs 25, 26, and Probe-29a and cuts swap by ~250 MB on 16 GB)
 d VICTORY_ALLOC system
 
-# CPU prep, batching, barrier coalescing, guard/copy-back & single-flight overlap
+# CPU prep, multi-core heap sync & texture workers, barrier coalescing, guard/copy-back & single-flight overlap
+d VICTORY_HEAP_SYNC_THREADS 6
+d VICTORY_TEXTURE_WORKERS 6
 d VICTORY_SLOT_STEPS batch
 d VICTORY_HEAP_SYNC_FAST 1
 d VICTORY_TABLE_MEMO 1
@@ -83,6 +86,8 @@ d VICTORY_NMT_COPIES 1
 d VICTORY_FLUSH_OVERLAPPING 1
 d VICTORY_DISPATCH_BATCH 1
 d VICTORY_JOIN_BARRIERS 1
+d VICTORY_WIDENED_IN_PLACE 1
+d VICTORY_SNAPSHOT_SPANS 1
 d VICTORY_COPY_BACK_SPANS 1
 d VICTORY_VETTED_PAGES 1
 d VICTORY_OPENED_FAULTS 1
@@ -93,7 +98,10 @@ d VICTORY_FLIGHTS_FOOTPRINT fast
 d VICTORY_LANDER 0
 d VICTORY_DSTORAGE_ORDER 1
 
-# Exact Apple-GPU shader speedups (F16_HOST stays off)
+# Exact Apple-GPU shader speedups (shader-cache-keyed; re-warm with --warm or --warm-all after changing)
+d VICTORY_F16_HOST 1
+d VICTORY_READ_MARKS host
+d VICTORY_ATOMIC_UMAX 1
 d VICTORY_ATOMIC_RACY 1
 d VICTORY_FAST_MATH 1
 d VICTORY_FAST_FLUSH 1
