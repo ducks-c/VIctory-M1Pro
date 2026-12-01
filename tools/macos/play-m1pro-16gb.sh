@@ -1,6 +1,6 @@
 #!/bin/sh
 # Tuned for Apple M1 Pro (16 GB unified RAM) running Xbox Series S profile
-# (--console series-s) at 1920x1080 (Run 24 verified configuration).
+# (--console series-s) at 1920x1080 (Run 25 verified configuration).
 #
 # Usage:
 #   VICTORY_GAME_EXE="/path/to/game_scarlett_master.exe" ./tools/macos/play-m1pro-16gb.sh [extra victory args]
@@ -48,6 +48,10 @@ d VICTORY_RAM_FREE 0.25
 d VICTORY_RELEASE_COPIES 1
 d VICTORY_PLACED_NORMAL 1
 d VICTORY_DSTORAGE_RAM_ACCOUNTING 1
+d VICTORY_SMALL_LOOSE_WINDOWS 1
+d VICTORY_EVICT_HEAP_UAV 1
+d VICTORY_SPILL_SHADERS 1
+d VICTORY_STEP_OVER pool
 d VICTORY_WC_NO_BACK 1
 d VICTORY_WC_NO_BACK_MIN_KB 1024
 d VICTORY_PRELUDE_POOL 1
@@ -59,12 +63,16 @@ d VICTORY_NO_HANG_WATCHDOG 1
 # Wine Mach semaphore sync instead of wineserver IPC (WINEMSYNC=0 to disable)
 d WINEMSYNC 1
 
-# CPU prep, batching, barrier coalescing & single-flight overlap
+# CPU prep, batching, barrier coalescing, guard/copy-back & single-flight overlap
 d VICTORY_SLOT_STEPS batch
 d VICTORY_HEAP_SYNC_FAST 1
 d VICTORY_TABLE_MEMO 1
 d VICTORY_DISPATCH_BATCH 1
 d VICTORY_JOIN_BARRIERS 1
+d VICTORY_COPY_BACK_SPANS 1
+d VICTORY_VETTED_PAGES 1
+d VICTORY_OPENED_FAULTS 1
+d VICTORY_TEXTURE_READ_COALESCE 1
 d VICTORY_FLIGHTS 1
 d VICTORY_LANDER 0
 d VICTORY_DSTORAGE_ORDER 1
