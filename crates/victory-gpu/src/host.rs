@@ -5590,6 +5590,7 @@ impl Batch {
             .map(|(from, to)| to - from)
             .sum();
         let mut total = 0;
+        let mut total_us: u64 = 0;
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
         // mac (`VICTORY_PREP_FLUSH`): in two phases (`crate::prep_cut`).
@@ -5622,20 +5623,8 @@ impl Batch {
                 let key = std::sync::Arc::as_ptr(&shadow) as usize;
                 let (start, len) = shadow.range();
                 let (before, mut spent) = (total, 0);
-                for (from, to, copied, us) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    spent += us;
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        counted.range(from, to - from, us, 0);
-                        self.summary
-                            .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
-                    }
-                    PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                    PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
-                    REFRESH_CLOCK[2].fetch_add(us, Ordering::Relaxed);
-                    crate::memory_kinds::refreshed(from, copied, us);
-                    total += copied;
-                    let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
+                let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+                if !done.is_empty() {
                     let (_, have) = match self.current.entry(key) {
                         std::collections::hash_map::Entry::Vacant(vacant) => {
                             self.extents
@@ -5644,7 +5633,20 @@ impl Batch {
                         }
                         std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
                     };
-                    have.insert(from, to, 0);
+                    for (from, to, copied, us) in done {
+                        spent += us;
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            counted.range(from, to - from, us, 0);
+                            self.summary
+                                .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
+                        }
+                        total_us = total_us.wrapping_add(us);
+                        crate::memory_kinds::refreshed(from, copied, us);
+                        total += copied;
+                        let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
+                        have.insert(from, to, 0);
+                    }
                 }
                 if total > before {
                     self.copied.0 += 1;
@@ -5654,12 +5656,16 @@ impl Batch {
                     }
                 }
             }
+            PREPARING[0].fetch_add(total_us, Ordering::Relaxed);
+            PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
+            REFRESH_CLOCK[2].fetch_add(total_us, Ordering::Relaxed);
             return total;
         }
         for (shadow, ranges) in work {
             let key = std::sync::Arc::as_ptr(&shadow) as usize;
             let (start, len) = shadow.range();
             let (before, mut spent) = (total, 0);
+            let mut have_entry = None;
             for (from, to) in ranges.iter() {
                 let started = std::time::Instant::now();
                 let copied = refresh(&shadow, from, to - from, self.early);
@@ -5671,23 +5677,21 @@ impl Batch {
                     self.summary
                         .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
                 }
-                PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
-                REFRESH_CLOCK[2].fetch_add(us, Ordering::Relaxed);
+                total_us = total_us.wrapping_add(us);
                 crate::memory_kinds::refreshed(from, copied, us);
                 total += copied;
                 let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
                 // The copy's memory joins the index as its first range
                 // joins `current`: a later title copy reaches it by its
                 // bytes.
-                let (_, have) = match self.current.entry(key) {
+                let have = have_entry.get_or_insert_with(|| match self.current.entry(key) {
                     std::collections::hash_map::Entry::Vacant(vacant) => {
                         self.extents
                             .flushed(key, start as usize, (start + len) as usize);
-                        vacant.insert((shadow.clone(), Default::default()))
+                        &mut vacant.insert((shadow.clone(), Default::default())).1
                     }
-                    std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
-                };
+                    std::collections::hash_map::Entry::Occupied(occupied) => &mut occupied.into_mut().1,
+                });
                 have.insert(from, to, 0);
             }
             if total > before {
@@ -5699,6 +5703,9 @@ impl Batch {
                 }
             }
         }
+        PREPARING[0].fetch_add(total_us, Ordering::Relaxed);
+        PREPARING[1].fetch_add(total as u64, Ordering::Relaxed);
+        REFRESH_CLOCK[2].fetch_add(total_us, Ordering::Relaxed);
         total
     }
 
