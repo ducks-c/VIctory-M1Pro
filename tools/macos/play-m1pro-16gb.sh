@@ -44,15 +44,14 @@ d VICTORY_RAY_SKIP resolve,activate,shadow,skin
 d VICTORY_SHARPEN 0.55
 d VICTORY_MAX_ANISO 4
 
-# 16 GB unified memory: budget-capped UMA zero-copy aliasing (hot dynamic <=256 MB arenas up to 768 MB),
+# 16 GB unified memory: keep ALIAS_BUFFERS=0 (GTA VI's hot shader-written arenas are 258-1277 MB,
+# too large to wire on 16 GB; smaller aliases corrupted textures & added +1 GB swap with 0 aliased writes),
 # macOS kern.memorystatus_level copy release, real-pressure texture eviction, and empty texture heap trimming
-d VICTORY_ALIAS_BUFFERS 1
-d VICTORY_ALIAS_MAX_MB 768
-d VICTORY_ALIAS_MAX_REGION_MB 256
+d VICTORY_ALIAS_BUFFERS 0
 d VICTORY_VIEW_INLINE all
 d VICTORY_GPU_BUDGET_MB 5500
-d VICTORY_RAM_LOW 0.06
-d VICTORY_RAM_FREE 0.10
+d VICTORY_RAM_LOW 0.08
+d VICTORY_RAM_FREE 0.12
 d VICTORY_RELEASE_COPIES host:3.0:4.0
 d VICTORY_EVICT_EVERY 30
 d VICTORY_PLACED_NORMAL 1
@@ -71,8 +70,9 @@ d VICTORY_NO_HANG_WATCHDOG 1
 
 # Wine Mach semaphore sync instead of wineserver IPC (WINEMSYNC=0 to disable)
 d WINEMSYNC 1
-# Return freed mimalloc arenas promptly to macOS on 16 GB (VICTORY_ALLOC=system to disable mimalloc)
-d MIMALLOC_PURGE_DELAY 10
+# Use the Windows system allocator (mimalloc broke indoor ceiling/room lighting across Runs 27-29;
+# system allocator verified bright in Runs 25, 26, and Probe-29a and cuts swap by ~250 MB on 16 GB)
+d VICTORY_ALLOC system
 
 # CPU prep, batching, barrier coalescing, guard/copy-back & single-flight overlap
 d VICTORY_SLOT_STEPS batch
@@ -88,7 +88,7 @@ d VICTORY_VETTED_PAGES 1
 d VICTORY_OPENED_FAULTS 1
 d VICTORY_TEXTURE_READ_COALESCE 1
 d VICTORY_FLIGHTS 1
-d VICTORY_FLIGHTS_WITH alias,writes,uploads2
+d VICTORY_FLIGHTS_WITH uploads2
 d VICTORY_FLIGHTS_FOOTPRINT fast
 d VICTORY_LANDER 0
 d VICTORY_DSTORAGE_ORDER 1
@@ -111,7 +111,7 @@ if [ -z "${VICTORY_PATCH_WIDE+x}" ] && [ -f "$REPO_ROOT/wide-sites.txt" ]; then
     export VICTORY_PATCH_WIDE="$REPO_ROOT/wide-sites.txt"
 fi
 
-# Keep Bink movies enabled by default (VICTORY_SKIP_BINK=1 skips non-looping movies, including in-world videos that affect indoor lighting)
+# Intro/logo Bink skip toggle (VICTORY_SKIP_BINK=1 skips non-looping videos; =all skips menu loops too)
 d VICTORY_SKIP_BINK 0
 
 # Auto-advance start screens cleanly; stops automatically before the world loads.
