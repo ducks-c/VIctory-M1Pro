@@ -64,6 +64,8 @@ d VICTORY_NO_HANG_WATCHDOG 1
 
 # Wine Mach semaphore sync instead of wineserver IPC (WINEMSYNC=0 to disable)
 d WINEMSYNC 1
+# Return freed mimalloc arenas promptly to macOS on 16 GB (VICTORY_ALLOC=system to disable mimalloc)
+d MIMALLOC_PURGE_DELAY 10
 
 # CPU prep, batching, barrier coalescing, guard/copy-back & single-flight overlap
 d VICTORY_SLOT_STEPS batch
