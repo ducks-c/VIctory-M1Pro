@@ -3,8 +3,10 @@
 # (--console series-s) at 1920x1080 (Run 25 verified configuration).
 #
 # Usage:
+#   VICTORY_GAME_EXE="/path/to/game_scarlett_master.exe" ./tools/macos/play-m1pro-16gb.sh --warm
 #   VICTORY_GAME_EXE="/path/to/game_scarlett_master.exe" ./tools/macos/play-m1pro-16gb.sh [extra victory args]
 #   ./tools/macos/play-m1pro-16gb.sh /path/to/game_scarlett_master.exe [extra victory args]
+#   VICTORY_SKIP_BINK=0 ./tools/macos/play-m1pro-16gb.sh ...   # play logos & intro videos (default: 1 skips them)
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -69,7 +71,6 @@ d VICTORY_HEAP_SYNC_FAST 1
 d VICTORY_TABLE_MEMO 1
 d VICTORY_LIST_FAST 1
 d VICTORY_NMT_COPIES 1
-d VICTORY_NMT_TEX micro,evict
 d VICTORY_DISPATCH_BATCH 1
 d VICTORY_JOIN_BARRIERS 1
 d VICTORY_COPY_BACK_SPANS 1
@@ -98,8 +99,30 @@ if [ -z "${VICTORY_PATCH_WIDE+x}" ] && [ -f "$REPO_ROOT/wide-sites.txt" ]; then
     export VICTORY_PATCH_WIDE="$REPO_ROOT/wide-sites.txt"
 fi
 
+# Skip non-looping Bink intro/logo videos (VICTORY_SKIP_BINK=0 to watch; =all to skip menu loops too)
+d VICTORY_SKIP_BINK 1
+
 # Auto-advance start screens cleanly; stops automatically before the world loads.
 d VICTORY_KEYS "menu:Enter"
+
+# CLI shader & pipeline warm-up mode (`--warm` / `--prewarm`)
+if [ "${1:-}" = "--warm" ] || [ "${1:-}" = "--prewarm" ]; then
+    shift
+    d VICTORY_HALVES_LOCAL 1
+    d VICTORY_HALVES_SHARED_LDS 1
+    d VICTORY_HALVES_EXCHANGE 1
+    d VICTORY_HALVES_WALK 1
+    d VICTORY_HALVES_WHOLE_WAVE 1
+    d VICTORY_HALVES_WHOLE_WAVE_LDS 03e3e26783a5799b,fd8393c7f4e0e3da,7168dd781ca7efb9,d2b169b82f67ec5b,edb8e66237fc38e6,049459e0c78e0d50,11276d0c8bbe180a
+    d VICTORY_HALVES_LDS_ROUNDS 1
+    d VICTORY_SHADER_OPT 64
+    d VICTORY_UAV_SIZE_LEVEL0 07f451a14b13fecb
+    d VICTORY_DESCRIPTOR_AS_DATA 1
+    d VICTORY_AMBIENT estimate
+    d VICTORY_AMBIENT_REFLECT_FLOOR 0.15
+    exec "$REPO_ROOT/tools/macos/victory.sh" translate --cache --pipelines \
+        "$(dirname "$VICTORY_GAME_EXE")" "$@"
+fi
 
 (sysctl vm.swapusage && memory_pressure | tail -n 1) || true
 
