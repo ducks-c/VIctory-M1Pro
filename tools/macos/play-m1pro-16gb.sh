@@ -25,8 +25,10 @@ if [ -z "${VICTORY_GAME_EXE:-}" ]; then
     fi
 fi
 
-# Display & visuals (0.00% crushed blacks, Plane 0 + Plane 1 UI, crisp cutscene bars)
-d VICTORY_OUTPUT 1920x1080
+# Display & visuals (720p output + 0.5 render scale + CAS sharpening for max 16 GB FPS & ~500 MB less RT VRAM;
+# for 1080p override: VICTORY_OUTPUT=1920x1080 VICTORY_PRESENT_MAX=1920x1080)
+d VICTORY_OUTPUT 1280x720
+d VICTORY_PRESENT_MAX 1280x720
 d VICTORY_RENDER_SCALE 0.5
 d VICTORY_AMBIENT_FLOOR 0.45
 d VICTORY_AMBIENT_SKY 0.36,0.01,0.4
@@ -41,7 +43,7 @@ d VICTORY_SKIP_PIPELINES ''
 # screen-probe ray activate, shadow rays, BVH mesh skinning & CopyForBVH vertex copies
 d VICTORY_RAY_SKIP resolve,activate,shadow,skin,bvh_copy
 # Plane 0 (3D scene) CAS sharpening & dynamic anisotropy cap (UI overlay stays crisp native)
-d VICTORY_SHARPEN 0.55
+d VICTORY_SHARPEN 0.65
 d VICTORY_MAX_ANISO 4
 
 # 16 GB unified memory: keep ALIAS_BUFFERS=0 (GTA VI's hot shader-written arenas are 258-1277 MB,
@@ -65,8 +67,7 @@ d VICTORY_WC_NO_BACK_MIN_KB 1024
 d VICTORY_PRELUDE_POOL 1
 d VICTORY_TEXTURE_MAX_DIM 512
 d VICTORY_TEXTURE_MAX_DIM_AUX 256
-# Keep BC mip cap deterministic (dynamic pressure halving caused 512x512 character/tattoo CopyTextureRegion mismatches)
-d VICTORY_TEXTURE_PRESSURE_CAP 0
+d VICTORY_TEXTURE_PRESSURE_CAP 1
 d VICTORY_NO_HANG_WATCHDOG 1
 
 # Wine Mach semaphore sync instead of wineserver IPC (WINEMSYNC=0 to disable)
@@ -75,14 +76,14 @@ d WINEMSYNC 1
 # system allocator verified bright in Runs 25, 26, and Probe-29a and cuts swap by ~250 MB on 16 GB)
 d VICTORY_ALLOC system
 
-# CPU prep, multi-core heap sync & texture workers, barrier coalescing, guard/copy-back & single-flight overlap
-d VICTORY_HEAP_SYNC_THREADS 6
-d VICTORY_TEXTURE_WORKERS 6
+# CPU prep, barrier coalescing, guard/copy-back, microtile detiling & single-flight overlap
+d VICTORY_HEAP_SYNC_THREADS 4
 d VICTORY_SLOT_STEPS batch
 d VICTORY_HEAP_SYNC_FAST 1
 d VICTORY_TABLE_MEMO 1
 d VICTORY_LIST_FAST 1
 d VICTORY_NMT_COPIES 1
+d VICTORY_NMT_TEX micro
 d VICTORY_FLUSH_OVERLAPPING 1
 d VICTORY_DISPATCH_BATCH 1
 d VICTORY_JOIN_BARRIERS 1
@@ -100,7 +101,6 @@ d VICTORY_DSTORAGE_ORDER 1
 
 # Exact Apple-GPU shader speedups (shader-cache-keyed; re-warm with --warm or --warm-all after changing)
 d VICTORY_F16_HOST 1
-d VICTORY_READ_MARKS host
 d VICTORY_ATOMIC_UMAX 1
 d VICTORY_ATOMIC_RACY 1
 d VICTORY_FAST_MATH 1
