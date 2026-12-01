@@ -22,6 +22,7 @@ victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
+victory-alloc = { path = "crates/victory-alloc" }
 
 # External crates
 anyhow = "1.0.104"
@@ -41,6 +42,8 @@ miniz_oxide = "0.9.1"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 rayon = "1.12"
+# The global allocator of our Windows binaries (`victory-alloc`).
+mimalloc = { version = "0.1.52", default-features = false }
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
 

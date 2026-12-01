@@ -238,6 +238,12 @@ pub mod heap_reports {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use copystat::CountingAlloc;
+
+/// With the `mimalloc` feature this crate's own test binaries allocate as
+/// `victory.exe` does.
+#[cfg(all(windows, test, feature = "mimalloc"))]
+#[global_allocator]
+static TEST_ALLOC: victory_alloc::Alloc = victory_alloc::Alloc;
 #[cfg(windows)]
 pub use alias::{
     alias_region, committed as alias_committed, enabled as alias_buffers, unalias_region,
