@@ -48,6 +48,9 @@ mod alias_plan;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+// Plain std, so its tests run everywhere (PR #1021: paged slot table).
+#[cfg(any(windows, test))]
+mod slot_table;
 #[cfg(windows)]
 mod capture;
 #[cfg(any(windows, test))]

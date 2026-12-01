@@ -5643,27 +5643,32 @@ impl Batch {
 
     /// [`Batch::flush_work`]'s refreshes.
     fn flush_made(&mut self, work: Vec<(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)>) -> usize {
-        let total_requested: usize = work
-            .iter()
-            .flat_map(|(_, ranges)| ranges.iter())
-            .map(|(from, to)| to - from)
-            .sum();
         let mut total = 0;
         let mut total_us: u64 = 0;
         #[cfg(feature = "diagnostics")]
         let mut counted = crate::copystat::hold();
         // mac (`VICTORY_PREP_FLUSH`): in two phases (`crate::prep_cut`).
         let two_phase = crate::prep_cut::flush() && !self.early && crate::watch::take_many_allowed();
-        if two_phase
-            || crate::shadow::parallel_copies_enabled()
-                && work.len() >= 2
-                && total_requested >= crate::shadow::PARALLEL_REFRESH_MIN_BYTES
-        {
+        // PR #974: short-circuit byte scan once PARALLEL_REFRESH_MIN_BYTES is reached.
+        let mut remaining = crate::shadow::PARALLEL_REFRESH_MIN_BYTES;
+        let run_parallel = two_phase
+            || (work.len() >= 2
+                && crate::shadow::parallel_copies_enabled()
+                && work.iter().flat_map(|(_, ranges)| ranges.iter()).any(|(from, to)| {
+                    remaining = remaining.saturating_sub(to - from);
+                    remaining == 0
+                }));
+        if run_parallel {
             type RefreshOut = Vec<(usize, usize, usize, u64)>;
             let results: Vec<Mutex<RefreshOut>> =
                 (0..work.len()).map(|_| Mutex::default()).collect();
             let early = self.early;
             if two_phase {
+                let total_requested: usize = work
+                    .iter()
+                    .flat_map(|(_, ranges)| ranges.iter())
+                    .map(|(from, to)| to - from)
+                    .sum();
                 refresh_in_two_phases(&work, &results, total_requested);
             } else {
                 crate::texture::in_parallel(crate::serial_clocks::Parallel::Refresh, work.len(), |i| {

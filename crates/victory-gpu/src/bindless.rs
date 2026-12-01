@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use crate::census_fast::{Fast, Hold, Tickets, Unordered};
-use crate::census_maps::{Counts, Hashing};
+use crate::census_maps::Counts;
 use crate::descriptor::View;
 use crate::host::HostList;
 use crate::object::This;
@@ -156,8 +156,10 @@ pub(crate) struct Census {
 type Hull = (Arc<Shadow>, u64, u64, bool, Option<u32>);
 
 struct Inner {
-    /// These two in the form `VICTORY_QUICK_SYNC` chooses (`crate::census_maps`).
-    slots: HashMap<u32, Seen, Hashing>,
+    /// What each slot views, by slot index in pages (PR #1021, [`crate::slot_table`]).
+    slots: crate::slot_table::SlotTable<Seen>,
+    /// Unordered access (UAV) buffer ranges only (PR #1031: SRV/CBV slots enter
+    /// `ends` directly without hashing into a 145k-entry range table).
     ranges: Counts<Range, (u32, Arc<Shadow>)>,
     textures: BTreeMap<usize, u32>,
     /// `ranges` merged per copy and kind ([`Viewed::ranges`]), kept current
@@ -191,7 +193,7 @@ impl Inner {
     fn new(fast: bool) -> Self {
         let [quick, _] = crate::mac_switches::quick_sync(crate::shader_cache::under_wine);
         Inner {
-            slots: HashMap::with_hasher(Hashing::new(quick)),
+            slots: crate::slot_table::SlotTable::new(quick),
             ranges: Counts::new(quick),
             textures: BTreeMap::new(),
             hulls: HashMap::new(),
@@ -249,51 +251,78 @@ impl Inner {
         let mut unordered_changed = false;
         match seen {
             Seen::Buffer(shadow, address, len, uav) => {
-                let key = (Arc::as_ptr(shadow) as usize, *address, address + len, *uav);
-                let e = self.ranges.entry_or(key, || (0, shadow.clone()));
-                let was = e.0;
-                step(&mut e.0);
-                let now = e.0;
-                if now == 0 {
-                    self.ranges.remove(&key);
-                }
-                // mac: an unordered range came or went (`crate::census_fast`).
-                if (was == 0) != (now == 0)
-                    && key.3
-                    && let Some(unordered) = &mut self.unordered
-                {
-                    if now > 0 {
-                        unordered.came(key, shadow);
-                    } else {
-                        unordered.went(&key);
+                let copy = Arc::as_ptr(shadow) as usize;
+                let end = address + len;
+                if *uav {
+                    let key = (copy, *address, end, true);
+                    let e = self.ranges.entry_or(key, || (0, shadow.clone()));
+                    let was = e.0;
+                    step(&mut e.0);
+                    let now = e.0;
+                    if now == 0 {
+                        self.ranges.remove(&key);
                     }
-                    unordered_changed = true;
-                }
-                // A range came or went: its copy's hull may change.
-                if (was == 0) != (now == 0) {
-                    let ends = self
-                        .ends
-                        .entry((key.0, key.3))
-                        .or_insert_with(|| (shadow.clone(), BTreeMap::new(), BTreeMap::new()));
-                    tally(&mut ends.1, key.1, now > 0);
-                    tally(&mut ends.2, key.2, now > 0);
-                    let hull = match (ends.1.keys().next(), ends.2.keys().next_back()) {
-                        (Some(&from), Some(&to)) => Some((shadow.clone(), from, to - from, key.3, shadow.dirty_bit())),
-                        _ => None,
-                    };
-                    // mac: and an unordered one came or went, its copy with
-                    // it (`VICTORY_FLIGHTS_FOOTPRINT`, [`Inner::uav`]).
-                    match hull {
-                        Some(hull) => {
-                            if self.hulls.insert((key.0, key.3), hull).is_none() && key.3 {
-                                self.uav_copy(key.0, shadow, true);
+                    // mac: an unordered range came or went (`crate::census_fast`).
+                    if (was == 0) != (now == 0)
+                        && let Some(unordered) = &mut self.unordered
+                    {
+                        if now > 0 {
+                            unordered.came(key, shadow);
+                        } else {
+                            unordered.went(&key);
+                        }
+                        unordered_changed = true;
+                    }
+                    // A range came or went: its copy's hull may change.
+                    if (was == 0) != (now == 0) {
+                        let ends = self
+                            .ends
+                            .entry((copy, true))
+                            .or_insert_with(|| (shadow.clone(), BTreeMap::new(), BTreeMap::new()));
+                        tally(&mut ends.1, *address, now > 0);
+                        tally(&mut ends.2, end, now > 0);
+                        let hull = match (ends.1.keys().next(), ends.2.keys().next_back()) {
+                            (Some(&from), Some(&to)) => {
+                                Some((shadow.clone(), from, to - from, true, shadow.dirty_bit()))
+                            }
+                            _ => None,
+                        };
+                        match hull {
+                            Some(hull) => {
+                                if self.hulls.insert((copy, true), hull).is_none() {
+                                    self.uav_copy(copy, shadow, true);
+                                }
+                            }
+                            None => {
+                                self.ends.remove(&(copy, true));
+                                if self.hulls.remove(&(copy, true)).is_some() {
+                                    self.uav_copy(copy, shadow, false);
+                                }
                             }
                         }
+                    }
+                } else {
+                    // PR #1031: SRV/CBV slots enter and leave `ends` directly without
+                    // hashing into `self.ranges`.
+                    let ends = self
+                        .ends
+                        .entry((copy, false))
+                        .or_insert_with(|| (shadow.clone(), BTreeMap::new(), BTreeMap::new()));
+                    tally(&mut ends.1, *address, add);
+                    tally(&mut ends.2, end, add);
+                    let hull = match (ends.1.keys().next(), ends.2.keys().next_back()) {
+                        (Some(&from), Some(&to)) => {
+                            Some((shadow.clone(), from, to - from, false, shadow.dirty_bit()))
+                        }
+                        _ => None,
+                    };
+                    match hull {
+                        Some(hull) => {
+                            self.hulls.insert((copy, false), hull);
+                        }
                         None => {
-                            self.ends.remove(&(key.0, key.3));
-                            if self.hulls.remove(&(key.0, key.3)).is_some() && key.3 {
-                                self.uav_copy(key.0, shadow, false);
-                            }
+                            self.ends.remove(&(copy, false));
+                            self.hulls.remove(&(copy, false));
                         }
                     }
                 }
@@ -335,34 +364,45 @@ fn count_fields(
     let mut unordered_changed = false;
     match seen {
         Seen::Buffer(shadow, address, len, uav) => {
-            let key = (Arc::as_ptr(shadow) as usize, *address, address + len, *uav);
-            let e = ranges.entry_or(key, || (0, shadow.clone()));
-            let was = e.0;
-            step(&mut e.0);
-            let now = e.0;
-            if now == 0 {
-                ranges.remove(&key);
-            }
-            if (was == 0) != (now == 0) {
-                if key.3
-                    && let Some(u) = unordered
-                {
-                    if now > 0 {
-                        u.came(key, shadow);
-                    } else {
-                        u.went(&key);
-                    }
-                    unordered_changed = true;
+            let copy = Arc::as_ptr(shadow) as usize;
+            let end = address + len;
+            if *uav {
+                let key = (copy, *address, end, true);
+                let e = ranges.entry_or(key, || (0, shadow.clone()));
+                let was = e.0;
+                step(&mut e.0);
+                let now = e.0;
+                if now == 0 {
+                    ranges.remove(&key);
                 }
+                if (was == 0) != (now == 0) {
+                    if let Some(u) = unordered {
+                        if now > 0 {
+                            u.came(key, shadow);
+                        } else {
+                            u.went(&key);
+                        }
+                        unordered_changed = true;
+                    }
+                    let ends = ends_map
+                        .entry((copy, true))
+                        .or_insert_with(|| (shadow.clone(), BTreeMap::new(), BTreeMap::new()));
+                    tally(&mut ends.1, *address, now > 0);
+                    tally(&mut ends.2, end, now > 0);
+                    let hk = (copy, true);
+                    if dirty_hulls.last() != Some(&hk) {
+                        dirty_hulls.push(hk);
+                    }
+                }
+            } else {
+                // PR #1031: SRV/CBV slots update `ends_map` directly without
+                // hashing into the 145k-entry `ranges` map.
                 let ends = ends_map
-                    .entry((key.0, key.3))
+                    .entry((copy, false))
                     .or_insert_with(|| (shadow.clone(), BTreeMap::new(), BTreeMap::new()));
-                tally(&mut ends.1, key.1, now > 0);
-                tally(&mut ends.2, key.2, now > 0);
-                // No search under the census lock: a repeat of the last pair
-                // is passed by here, the others at the end of the batch
-                // (`Inner::rebuild_hulls`).
-                let hk = (key.0, key.3);
+                tally(&mut ends.1, *address, add);
+                tally(&mut ends.2, end, add);
+                let hk = (copy, false);
                 if dirty_hulls.last() != Some(&hk) {
                     dirty_hulls.push(hk);
                 }
@@ -412,49 +452,50 @@ impl Inner {
     }
 
     fn enter_batch(&mut self, fast: &Fast<Shadow>, updates: &mut Vec<(u32, u64, Option<Seen>)>) {
-        use std::collections::hash_map::Entry;
         let mut olds: Vec<Seen> = Vec::with_capacity(updates.len());
         let mut dirty_hulls: Vec<(usize, bool)> = Vec::new();
         let mut changed = false;
 
-        // Pass 1: update `slots` in one hash probe each and add all new ranges
-        // before subtracting old ones so moving ranges never hit zero mid-batch.
+        // Pass 1: update `slots` directly in paged `SlotTable` and add all new
+        // ranges before subtracting old ones so moving ranges never hit zero mid-batch.
         for (index, ticket, seen) in updates.drain(..) {
             if !self.tickets.newer(index, ticket) {
                 continue;
             }
-            match (self.slots.entry(index), seen) {
-                (Entry::Occupied(mut occ), Some(new_seen)) => {
-                    if same_seen(occ.get(), &new_seen) {
-                        continue;
+            match seen {
+                Some(new_seen) => {
+                    if let Some(existing) = self.slots.get_mut(&index) {
+                        if same_seen(existing, &new_seen) {
+                            continue;
+                        }
+                        changed |= count_fields(
+                            &mut self.ranges,
+                            &mut self.textures,
+                            &mut self.ends,
+                            &mut self.unordered,
+                            &new_seen,
+                            true,
+                            &mut dirty_hulls,
+                        );
+                        olds.push(std::mem::replace(existing, new_seen));
+                    } else {
+                        changed |= count_fields(
+                            &mut self.ranges,
+                            &mut self.textures,
+                            &mut self.ends,
+                            &mut self.unordered,
+                            &new_seen,
+                            true,
+                            &mut dirty_hulls,
+                        );
+                        self.slots.insert(index, new_seen);
                     }
-                    changed |= count_fields(
-                        &mut self.ranges,
-                        &mut self.textures,
-                        &mut self.ends,
-                        &mut self.unordered,
-                        &new_seen,
-                        true,
-                        &mut dirty_hulls,
-                    );
-                    olds.push(occ.insert(new_seen));
                 }
-                (Entry::Vacant(vac), Some(new_seen)) => {
-                    changed |= count_fields(
-                        &mut self.ranges,
-                        &mut self.textures,
-                        &mut self.ends,
-                        &mut self.unordered,
-                        &new_seen,
-                        true,
-                        &mut dirty_hulls,
-                    );
-                    vac.insert(new_seen);
+                None => {
+                    if let Some(old) = self.slots.remove(&index) {
+                        olds.push(old);
+                    }
                 }
-                (Entry::Occupied(occ), None) => {
-                    olds.push(occ.remove());
-                }
-                (Entry::Vacant(_), None) => {}
             }
         }
 
@@ -746,7 +787,7 @@ impl Viewed {
         let mut slots: Vec<_> = inner
             .slots
             .iter()
-            .map(|(&i, seen)| match seen {
+            .map(|(i, seen)| match seen {
                 Seen::Buffer(s, a, l, u) => (i, 0u8, (Arc::as_ptr(s) as usize, *a, a + l, *u)),
                 Seen::Texture(r) => (i, 1, (*r, 0, 0, false)),
                 Seen::Left((kind, a, l)) => (i, 2, (*kind, *a, *l, false)),
@@ -1663,7 +1704,7 @@ pub(crate) fn slot_writes(viewed: &Viewed, indices: &[u32], mut each: impl FnMut
 /// walking every slot (verify2's detail, once a run).
 pub(crate) fn unordered_near(viewed: &Viewed, below: u64, from: u64, to: u64, mut each: impl FnMut(u32, u64, u64, bool)) {
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (&slot, seen) in &inner.slots {
+    for (slot, seen) in inner.slots.iter() {
         if let Seen::Buffer(_, address, len, true) = seen {
             let end = address + len;
             if *address < to && from < end {
