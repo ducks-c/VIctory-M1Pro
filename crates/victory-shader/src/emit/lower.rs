@@ -9115,6 +9115,28 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Whether some interpolation reads channel `ch` of input row `row`
+    /// with barycentric mode `center` (2: perspective, 4: linear center).
+    fn read_at_center_too(&self, row: u8, ch: u8, center: u8) -> bool {
+        self.interps.values().any(|i| match **i {
+            Interp::Interpolated {
+                attribute,
+                barycentric,
+                ..
+            } => {
+                attribute.row == row
+                    && attribute.channel == ch
+                    && !attribute.high
+                    && match barycentric {
+                        Barycentric::PerspectiveCenter => center == 2,
+                        Barycentric::LinearCenter => center == 4,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        })
+    }
+
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Some(&interp) = self.interps.get(&site) else {
             return Err("the first half of an interpolation");
@@ -9163,7 +9185,20 @@ impl<'a> Lower<'a> {
             let (id, col) = l
                 .find_input(row, ch)
                 .ok_or("an input the signature lacks")?;
+            // Read at both center and centroid of one kind (perspective or
+            // linear): declared at center, and its centroid reads evaluated
+            // with evalCentroid, in whichever order they come (ported from
+            // trustno1-coder/VIctory-NVIDIA 9f155ce3d).
+            let centroid = matches!(mode, 3 | 5) && l.read_at_center_too(row, ch, mode - 1);
             let e = &mut l.s.inputs[id];
+            if centroid && e.comp == 9 && (e.usage == 0 || e.interp == mode - 1) {
+                e.interp = mode - 1;
+                e.usage |= 1 << col;
+                let entry = l.s.entry;
+                let args = [l.s.m.i32(id as u32), l.s.m.i32(0), l.s.m.i8(col)];
+                let v = l.s.op(entry, "evalCentroid.f32", Attr::ReadNone, l.s.t.f32, 89, &args);
+                return Ok(l.s.m.cast(entry, Cast::Bitcast, v, l.s.t.i32));
+            }
             if e.interp != mode && e.usage != 0 {
                 return Err("one input interpolated two ways");
             }
