@@ -40,9 +40,14 @@ uint clamped(uint at) {
         cost = g.x * g.y * g.z * 64;
         dest.Store3(at, g);
     } else {
-        // Mesh dispatches: the console's are one-dimensional.
-        uint3 g = args.Load3(at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // Mesh dispatches: the console's are one-dimensional; unfilled slots
+        // (`> 65535`, e.g. `0xffffffff`) run empty instead of clamping to 65535.
+        uint3 raw_g = args.Load3(at);
+        uint one = raw_g.x > 0u ? 1u : 0u;
+        uint3 g = uint3(raw_g.x, one, one);
+        if (raw_g.x > 65535u) {
+            g = uint3(0u, 0u, 0u);
+        }
         cost = g.x * g.y * g.z * 128;
         dest.Store3(at, g);
     }

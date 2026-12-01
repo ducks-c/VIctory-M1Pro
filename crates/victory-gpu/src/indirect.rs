@@ -168,8 +168,12 @@ uint clamped(uint at) {
         cost = g.x * g.y * g.z * 64;
         dest.Store3(at, g);
     } else {
-        uint3 g = load3(at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        uint3 raw_g = load3(at);
+        uint one = raw_g.x > 0u ? 1u : 0u;
+        uint3 g = uint3(raw_g.x, one, one);
+        if (raw_g.x > 65535u) {
+            g = uint3(0u, 0u, 0u);
+        }
         cost = g.x * g.y * g.z * 128;
         dest.Store3(at, g);
     }
@@ -257,8 +261,12 @@ uint clamped(uint kind, uint slot, uint at, uint put) {
         cost = g.x * g.y * g.z * 64;
         dest.Store3(put, g);
     } else {
-        uint3 g = load3(slot, at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        uint3 raw_g = load3(slot, at);
+        uint one = raw_g.x > 0u ? 1u : 0u;
+        uint3 g = uint3(raw_g.x, one, one);
+        if (raw_g.x > 65535u) {
+            g = uint3(0u, 0u, 0u);
+        }
         cost = g.x * g.y * g.z * 128;
         dest.Store3(put, g);
     }
