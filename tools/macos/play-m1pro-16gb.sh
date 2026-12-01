@@ -105,9 +105,9 @@ d VICTORY_SKIP_BINK 1
 # Auto-advance start screens cleanly; stops automatically before the world loads.
 d VICTORY_KEYS "menu:Enter"
 
-# CLI shader & pipeline warm-up mode (`--warm` / `--prewarm`)
-if [ "${1:-}" = "--warm" ] || [ "${1:-}" = "--prewarm" ]; then
-    shift
+# CLI shader warm-up modes (`--warm` for all shaders; `--warm-all` for shaders + all 27k Metal pipelines)
+if [ "${1:-}" = "--warm" ] || [ "${1:-}" = "--prewarm" ] || [ "${1:-}" = "--warm-all" ]; then
+    mode="$1"; shift
     d VICTORY_HALVES_LOCAL 1
     d VICTORY_HALVES_SHARED_LDS 1
     d VICTORY_HALVES_EXCHANGE 1
@@ -120,7 +120,11 @@ if [ "${1:-}" = "--warm" ] || [ "${1:-}" = "--prewarm" ]; then
     d VICTORY_DESCRIPTOR_AS_DATA 1
     d VICTORY_AMBIENT estimate
     d VICTORY_AMBIENT_REFLECT_FLOOR 0.15
-    exec "$REPO_ROOT/tools/macos/victory.sh" translate --cache --pipelines \
+    if [ "$mode" = "--warm-all" ]; then
+        exec "$REPO_ROOT/tools/macos/victory.sh" translate --cache --pipelines \
+            "$(dirname "$VICTORY_GAME_EXE")" "$@"
+    fi
+    exec "$REPO_ROOT/tools/macos/victory.sh" translate --cache \
         "$(dirname "$VICTORY_GAME_EXE")" "$@"
 fi
 
