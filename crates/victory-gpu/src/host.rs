@@ -5434,27 +5434,31 @@ impl Batch {
 
     /// [`Batch::add`], as it was before `lander`.
     fn add_now(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        if !self.stash.0.is_empty() {
-            self.replay();
-        }
         let (key, end) = (std::sync::Arc::as_ptr(shadow) as usize, address + len);
-        if self.last_added == (key, address, end) && len > 0 {
-            return;
-        }
-        // Title memory that is the copy's own: nothing to copy, ever.
-        if shadow.is_aliased() && len > 0 {
-            self.zero_copy.entry(key).or_default().insert(address, end, JOIN);
-        }
-        // Nothing to copy: a world submission asks for every copy its heaps'
-        // views and page tables reach (~9,000), a few of them written.
-        // mac: but while the submission left still runs beside this one, a
-        // clean copy its landing may tell stays, for after its finish
-        // (`crate::flights::asked`, `unwaited::flights::landing`). When the
-        // copy is already dirty (`!clean`), `flights::asked` is always true,
-        // so skip the thread-local landing check completely.
         let clean = shadow.clean();
         if clean {
-            if !unwaited::flights::with_landing(|beside| crate::flights::asked(true, beside, address, len)) {
+            // Fast path for the ~21,000 clean refresh asks per frame: do a single
+            // TLS lookup (`with_landing`) instead of separate `replay()` +
+            // `with_landing()` calls. If nothing runs beside (`beside.is_none()`),
+            // replay any stashed asks once and return (`asked(true, None, ..)` is false).
+            let mut beside_active = false;
+            let keep = unwaited::flights::with_landing(|beside| {
+                beside_active = beside.is_some();
+                crate::flights::asked(true, beside, address, len)
+            });
+            if !beside_active {
+                if !self.stash.0.is_empty() {
+                    self.replay();
+                }
+                if shadow.is_aliased() && len > 0 {
+                    self.zero_copy.entry(key).or_default().insert(address, end, JOIN);
+                }
+                return;
+            }
+            if shadow.is_aliased() && len > 0 {
+                self.zero_copy.entry(key).or_default().insert(address, end, JOIN);
+            }
+            if !keep {
                 return;
             }
             unwaited::flights::kept_clean();
@@ -5463,6 +5467,17 @@ impl Batch {
                 unwaited::flights::stashed();
                 self.stash.0.keep((shadow.clone(), address, len));
                 return;
+            }
+        } else {
+            if !self.stash.0.is_empty() {
+                self.replay();
+            }
+            if self.last_added == (key, address, end) && len > 0 {
+                return;
+            }
+            // Title memory that is the copy's own: nothing to copy, ever.
+            if shadow.is_aliased() && len > 0 {
+                self.zero_copy.entry(key).or_default().insert(address, end, JOIN);
             }
         }
         // Only what is not current: most lists ask for a copy whole, after

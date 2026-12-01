@@ -944,6 +944,19 @@ fn alias_locked(base: usize, len: usize, preserve_contents: bool) -> bool {
     }
     let (_, current_bytes) = crate::shadow::aliased_totals();
     if !within_alias_budget(len, current_bytes, max_total_bytes(), max_region_bytes()) {
+        static SKIPPED_BUDGET: AtomicU64 = AtomicU64::new(0);
+        let n = SKIPPED_BUDGET.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                base = format_args!("{base:#x}"),
+                len_mb = len >> 20,
+                current_mb = current_bytes >> 20,
+                max_total_mb = max_total_bytes().map_or(0, |b| b >> 20),
+                max_region_mb = max_region_bytes().map_or(0, |b| b >> 20),
+                "VICTORY_ALIAS_MAX_MB: skipped aliasing region outside budget"
+            );
+        }
         return false;
     }
     let Some(end) = base.checked_add(len) else {

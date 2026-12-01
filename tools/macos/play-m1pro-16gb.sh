@@ -4,9 +4,10 @@
 #
 # Usage:
 #   VICTORY_GAME_EXE="/path/to/game_scarlett_master.exe" ./tools/macos/play-m1pro-16gb.sh --warm
+#   VICTORY_GAME_EXE="/path/to/game_scarlett_master.exe" ./tools/macos/play-m1pro-16gb.sh --warm-all
 #   VICTORY_GAME_EXE="/path/to/game_scarlett_master.exe" ./tools/macos/play-m1pro-16gb.sh [extra victory args]
 #   ./tools/macos/play-m1pro-16gb.sh /path/to/game_scarlett_master.exe [extra victory args]
-#   VICTORY_SKIP_BINK=0 ./tools/macos/play-m1pro-16gb.sh ...   # play logos & intro videos (default: 1 skips them)
+#   VICTORY_SKIP_BINK=1 ./tools/macos/play-m1pro-16gb.sh ...   # skip non-looping Bink movies (default: 0)
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -36,21 +37,22 @@ d VICTORY_EXPOSURE_REALTIME 1
 # Restore indirect diffuse/in-scattering (731a39171b568298), GPU heap defrag (02384a60fda6f2d0),
 # and the fixed far-reflection pass (6d7fe7745ab9c6d8, fixed by VICTORY_HALVES_WHOLE_WAVE=1).
 d VICTORY_SKIP_PIPELINES ''
-# Skip no-BVH screen-probe ray activate, shadow rays & BVH mesh skinning (keep resolve for reflections)
-d VICTORY_RAY_SKIP activate,shadow,skin
+# Skip no-BVH ray resolve (591 zero-group indirect dispatches/frame when BVH is held back),
+# screen-probe ray activate, shadow rays & BVH mesh skinning
+d VICTORY_RAY_SKIP resolve,activate,shadow,skin
 # Plane 0 (3D scene) CAS sharpening & dynamic anisotropy cap (UI overlay stays crisp native)
 d VICTORY_SHARPEN 0.55
 d VICTORY_MAX_ANISO 4
 
-# 16 GB unified memory: budget-capped UMA zero-copy aliasing (hot dynamic <=16 MB buffers up to 512 MB),
-# macOS kern.memorystatus_level copy release, empty texture heap trimming, and copy-back savings
+# 16 GB unified memory: budget-capped UMA zero-copy aliasing (hot dynamic <=256 MB arenas up to 768 MB),
+# macOS kern.memorystatus_level copy release, real-pressure texture eviction, and empty texture heap trimming
 d VICTORY_ALIAS_BUFFERS 1
-d VICTORY_ALIAS_MAX_MB 512
-d VICTORY_ALIAS_MAX_REGION_MB 16
+d VICTORY_ALIAS_MAX_MB 768
+d VICTORY_ALIAS_MAX_REGION_MB 256
 d VICTORY_VIEW_INLINE all
 d VICTORY_GPU_BUDGET_MB 5500
-d VICTORY_RAM_LOW 0.20
-d VICTORY_RAM_FREE 0.25
+d VICTORY_RAM_LOW 0.06
+d VICTORY_RAM_FREE 0.10
 d VICTORY_RELEASE_COPIES host:3.0:4.0
 d VICTORY_EVICT_EVERY 30
 d VICTORY_PLACED_NORMAL 1
@@ -87,6 +89,7 @@ d VICTORY_OPENED_FAULTS 1
 d VICTORY_TEXTURE_READ_COALESCE 1
 d VICTORY_FLIGHTS 1
 d VICTORY_FLIGHTS_WITH alias,writes,uploads2
+d VICTORY_FLIGHTS_FOOTPRINT fast
 d VICTORY_LANDER 0
 d VICTORY_DSTORAGE_ORDER 1
 
@@ -108,8 +111,8 @@ if [ -z "${VICTORY_PATCH_WIDE+x}" ] && [ -f "$REPO_ROOT/wide-sites.txt" ]; then
     export VICTORY_PATCH_WIDE="$REPO_ROOT/wide-sites.txt"
 fi
 
-# Skip non-looping Bink intro/logo videos (VICTORY_SKIP_BINK=0 to watch; =all to skip menu loops too)
-d VICTORY_SKIP_BINK 1
+# Keep Bink movies enabled by default (VICTORY_SKIP_BINK=1 skips non-looping movies, including in-world videos that affect indoor lighting)
+d VICTORY_SKIP_BINK 0
 
 # Auto-advance start screens cleanly; stops automatically before the world loads.
 d VICTORY_KEYS "menu:Enter"
