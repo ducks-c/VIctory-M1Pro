@@ -160,19 +160,47 @@ fn map_dll(
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    let key = name.to_ascii_lowercase();
+    // Preserve host/HLE filtering: only names selected as title DLLs are paths.
+    if !seen.insert(key.clone()) || !wanted(&key) {
         return Ok(());
     }
+    if !is_simple_title_dll_name(name) {
+        return Ok(());
+    }
+    let Some(path) = find_title_dll_file(dirs.0, name) else {
+        return Ok(());
+    };
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
-    loaded.push((name, image));
+    loaded.push((key, image));
     Ok(())
 }
 
+/// Returns whether a title DLL name is exactly one normal path component.
+///
+/// This is deliberately lexical. Containment through symlinks/reparse points
+/// would require separate canonicalization as future defense in depth.
+fn is_simple_title_dll_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+/// Look for an exact path first, then handle case-sensitive volumes.
+fn find_title_dll_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let exact = dir.join(name);
+    exact.is_file().then_some(exact).or_else(|| scan_title_dll_file(dir, name))
+}
+
+fn scan_title_dll_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        (entry.file_name().to_str()?.eq_ignore_ascii_case(name) && path.is_file())
+            .then_some(path)
+    })
+}
 /// Resolves through `inner`, then through the exports of the title's DLLs.
 pub struct WithTitleDlls<'a> {
     pub inner: &'a dyn ImportResolver,
@@ -437,5 +465,55 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_title_dll_file, is_simple_title_dll_name, scan_title_dll_file};
+
+    #[test]
+    fn scans_for_mixed_case_title_dll_files_but_not_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let dll = dir.join("Synthetic.DLL");
+        std::fs::write(&dll, b"fixture").unwrap();
+        std::fs::create_dir(dir.join("Folder.DLL")).unwrap();
+        assert_eq!(scan_title_dll_file(dir, "synthetic.dll"), Some(dll.clone()));
+        assert_eq!(find_title_dll_file(dir, "Synthetic.DLL"), Some(dll));
+        assert_eq!(find_title_dll_file(dir, "folder.dll"), None);
+        assert_eq!(find_title_dll_file(dir, "absent.dll"), None);
+    }
+
+    #[test]
+    fn accepts_a_normal_title_dll_name() {
+        assert!(is_simple_title_dll_name("title.dll"));
+    }
+
+    #[test]
+    fn rejects_parent_components_in_title_dll_names() {
+        for name in ["../outside.dll", r"..\outside.dll"] {
+            assert!(!is_simple_title_dll_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_subdirectories_in_title_dll_names() {
+        for name in ["subdir/title.dll", r"subdir\title.dll"] {
+            assert!(!is_simple_title_dll_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_absolute_and_prefixed_title_dll_names() {
+        for name in [
+            r"\outside.dll",
+            r"C:\outside.dll",
+            "C:/outside.dll",
+            r"\\server\share\outside.dll",
+            r"\\?\C:\outside.dll",
+        ] {
+            assert!(!is_simple_title_dll_name(name), "{name:?}");
+        }
     }
 }
