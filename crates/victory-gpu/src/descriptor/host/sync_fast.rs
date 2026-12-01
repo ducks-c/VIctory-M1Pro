@@ -1374,6 +1374,9 @@ impl HostHeap {
         new: Option<(&ID3D12Resource, usize, Option<HeldSource>)>,
         retired_local: &mut Vec<ID3D12Resource>,
     ) {
+        if new.is_none() && self.kept_raw.get(index as usize) == 0 {
+            return;
+        }
         let split = self.kept.split();
         let old = self.kept.with(index as usize, |kept, at| {
             let slot = kept.slot(at, new.is_some())?;
@@ -1388,12 +1391,14 @@ impl HostHeap {
                 Some(HeldSource::Widened(view, _)) => Some(view.clone()),
                 _ => None,
             });
+            let new_raw = new.as_ref().map_or(0, |(_, r, _)| *r);
             let resource = new.map(|(buf, _, src)| (buf.clone(), src));
             let new_widened = resource.as_ref().and_then(|(_, source)| match source {
                 Some(HeldSource::Widened(view, _)) => Some(view.clone()),
                 _ => None,
             });
             let old = std::mem::replace(slot, resource);
+            self.kept_raw.set(index as usize, new_raw);
             self.note_widened(old_widened.as_ref(), false);
             self.note_widened(new_widened.as_ref(), true);
             #[cfg(feature = "diagnostics")]

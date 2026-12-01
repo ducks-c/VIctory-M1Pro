@@ -893,6 +893,10 @@ struct Resource {
     /// given up by [`evict`]); `Some(None)`: the host refused it.
     #[cfg(windows)]
     host: std::sync::Mutex<Option<Option<std::sync::Arc<HostTexture>>>>,
+    /// Whether this texture is currently registered in [`TEXTURES_AT`]
+    /// (updated under that lock).
+    #[cfg(windows)]
+    listed: std::sync::atomic::AtomicBool,
     /// The creation's initial state and clear value, for the host texture.
     #[cfg(windows)]
     made_with: (u32, Option<[u32; 5]>),
@@ -2591,6 +2595,8 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: std::sync::Mutex::new(None),
+        #[cfg(windows)]
+        listed: std::sync::atomic::AtomicBool::new(false),
         // The clear value names the format too: format, then color or
         // depth and stencil (5 words), kept for when the texture is made.
         #[cfg(windows)]
@@ -2610,7 +2616,15 @@ fn hand_out_resource(
             .unwrap_or_else(|e| e.into_inner())
             .insert(at);
         let mut map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(resource.data() as u64).or_default().push(at);
+        let data_at = resource.data() as u64;
+        if desc.flags & WRITTEN_TEXTURE_FLAGS != 0 {
+            WRITTEN_AT[written_bucket(data_at)]
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        map.entry(data_at).or_default().push(at);
+        resource
+            .listed
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2641,6 +2655,27 @@ pub(crate) fn hold(this: This) -> Option<Held> {
 #[cfg(windows)]
 static TEXTURES_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Texture flags indicating GPU write capability (render target, depth, UAV).
+#[cfg(windows)]
+const WRITTEN_TEXTURE_FLAGS: u32 = 0x7;
+
+/// Count of GPU-writable textures in [`TEXTURES_AT`] per address bucket,
+/// updated under [`TEXTURES_AT`]. [`alias_source`] checks this lock-free so
+/// texture reads during command recording avoid the global mutex when no
+/// writable sibling exists in the bucket.
+#[cfg(windows)]
+const WRITTEN_BUCKETS: usize = 1 << 16;
+#[cfg(windows)]
+static WRITTEN_AT: [std::sync::atomic::AtomicU32; WRITTEN_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; WRITTEN_BUCKETS];
+
+#[cfg(windows)]
+#[inline]
+fn written_bucket(address: u64) -> usize {
+    let mixed = address.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mixed ^ (mixed >> 32)) as usize) & (WRITTEN_BUCKETS - 1)
+}
 
 /// A live reference to a title resource, taken under the lookup table's lock
 /// so the title cannot free it while the caller uses it.
@@ -2678,12 +2713,20 @@ impl Drop for Held {
 /// one memory, and views of buffers are not matched.
 #[cfg(windows)]
 pub(crate) fn alias_source(placed: This) -> Option<This> {
-    const WRITTEN: u32 = 0x7; // render target, depth, unordered access
+    const WRITTEN: u32 = WRITTEN_TEXTURE_FLAGS;
     // A shader view of no resource (a null view) has no memory.
     if placed.is_null() {
         return None;
     }
     let b = resource(placed);
+    let at = b.data() as u64;
+    let written_here = WRITTEN_AT[written_bucket(at)].load(std::sync::atomic::Ordering::Acquire);
+    let own = u32::from(
+        b.desc.flags & WRITTEN != 0 && b.listed.load(std::sync::atomic::Ordering::Acquire),
+    );
+    if written_here <= own {
+        return None;
+    }
     let map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = |d: &ResourceDesc| {
         let (size, block) = element(d.format)?;
@@ -2745,7 +2788,12 @@ impl Drop for Resource {
             let mut map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
             let at = self.data() as u64;
             if let Some(list) = map.get_mut(&at) {
+                let before = list.len();
                 list.retain(|&r| r != std::ptr::from_ref::<Resource>(self) as usize);
+                if list.len() != before && self.desc.flags & WRITTEN_TEXTURE_FLAGS != 0 {
+                    WRITTEN_AT[written_bucket(at)]
+                        .fetch_sub(1, std::sync::atomic::Ordering::Release);
+                }
                 if list.is_empty() {
                     map.remove(&at);
                 }

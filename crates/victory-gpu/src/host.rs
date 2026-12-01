@@ -1308,6 +1308,10 @@ pub(crate) struct HostList {
     /// The draw or dispatch being recorded runs a program using title
     /// memory ([`HostList::writer_uses_memory`]).
     memory_writer: std::sync::atomic::AtomicBool,
+    /// Whether the list is closed (not recording): `reset` may only reset
+    /// its allocator then (an open list makes `ID3D12CommandAllocator::Reset`
+    /// fail with `E_FAIL`).
+    closed: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one (lazily created
     /// when `VICTORY_PRELUDE_POOL=0`; otherwise taken per-submission from `PRELUDE_POOL`).
     prelude: OnceLock<Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>>,
@@ -1894,6 +1898,7 @@ impl Host {
                 widened_states: Mutex::default(),
                 ours: false.into(),
                 memory_writer: false.into(),
+                closed: false.into(),
                 prelude: OnceLock::new(),
                 pipelines: Mutex::default(),
                 memory_programs: Mutex::default(),
@@ -3473,11 +3478,16 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.closed.store(true, Ordering::Relaxed);
     }
 
     /// Only after the list's last submission finished (every one is waited
-    /// for).
+    /// for), and never while it is open: `ID3D12CommandAllocator::Reset`
+    /// returns `E_FAIL` for an actively recording command list.
     pub(crate) fn reset(&self) {
+        if !self.closed.load(Ordering::Relaxed) {
+            self.close();
+        }
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -3512,6 +3522,7 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        self.closed.store(false, Ordering::Relaxed);
         self.changed_deferred();
     }
 

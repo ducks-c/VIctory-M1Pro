@@ -1088,21 +1088,15 @@ impl Staging {
             }
             let mut scratch = Scratch::take(size);
             let read = &mut scratch.0[..size];
-            let mut done: Vec<(usize, usize)> = Vec::new();
-            for &i in &touched {
-                let (a, b) = span(i);
-                if !done.contains(&(a, b)) {
-                    read_span_skipping_unmapped(read, start, a, b, &last.unmapped, |off, dst| {
-                        crate::host::copy_mapped(
-                            dst.as_mut_ptr(),
-                            self.memory.wrapping_add(off),
-                            dst.len(),
-                            false,
-                        );
-                    });
-                    done.push((a, b));
-                }
-            }
+            let source = touched.iter().map(|&i| span(i));
+            read_tracked_spans(read, start, source, &last.unmapped, coalesce_reads(), |off, dst| {
+                crate::host::copy_mapped(
+                    dst.as_mut_ptr(),
+                    self.memory.wrapping_add(off),
+                    dst.len(),
+                    false,
+                );
+            });
             let fresh: Vec<Sub> = touched
                 .into_iter()
                 .filter(|&i| {
@@ -1837,6 +1831,47 @@ fn all_pages_unmapped(
     let page = crate::watch::PAGE;
     let pages = a0 / page..b0.div_ceil(page);
     unmapped.range(pages.clone()).copied().eq(pages)
+}
+
+fn coalesce_reads() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_READ_COALESCE"))
+}
+
+/// Reads the tiled bytes needed by selected subresources, optionally joining
+/// touching and overlapping ranges before splitting around unmapped pages.
+fn read_tracked_spans(
+    read: &mut [u8],
+    start: usize,
+    spans: impl IntoIterator<Item = (usize, usize)>,
+    unmapped: &std::collections::BTreeSet<usize>,
+    coalesce: bool,
+    mut read_mapped: impl FnMut(usize, &mut [u8]),
+) -> (usize, usize) {
+    let (mut mapped, mut zeroed) = (0, 0);
+    let mut read_span = |a, b| {
+        let (bytes, zeros) = read_span_skipping_unmapped(read, start, a, b, unmapped, &mut read_mapped);
+        mapped += bytes;
+        zeroed += zeros;
+    };
+    if coalesce {
+        let mut merged = crate::ranges::Ranges::default();
+        for (a, b) in spans {
+            merged.insert(a, b, 0);
+        }
+        for (a, b) in merged.iter() {
+            read_span(a, b);
+        }
+    } else {
+        let mut done = Vec::new();
+        for (a, b) in spans {
+            if a < b && !done.contains(&(a, b)) {
+                read_span(a, b);
+                done.push((a, b));
+            }
+        }
+    }
+    (mapped, zeroed)
 }
 
 /// Reads `[a, b)` of a texture starting at `start` into `read[a..b]`, filling

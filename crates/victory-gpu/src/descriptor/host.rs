@@ -244,6 +244,41 @@ impl UploadQueue {
     }
 }
 
+/// Slots per page of [`RawHolds`].
+const RAW_PAGE: usize = 256;
+
+/// [`HostHeap::kept_raw`]: a word per slot, read without a lock; pages are
+/// allocated lazily when a slot first holds a host resource (PR #925 /
+/// cool_fox #188: a draw's slot mostly holds what it held already).
+struct RawHolds(Box<[std::sync::OnceLock<Box<[std::sync::atomic::AtomicUsize]>>]>);
+
+impl RawHolds {
+    fn new(len: usize) -> Self {
+        Self((0..len.div_ceil(RAW_PAGE)).map(|_| std::sync::OnceLock::new()).collect())
+    }
+
+    /// Called under [`HostHeap::kept`]'s lock.
+    fn set(&self, index: usize, raw: usize) {
+        let Some(page) = self.0.get(index / RAW_PAGE) else {
+            return;
+        };
+        if raw == 0 && page.get().is_none() {
+            return;
+        }
+        let words = page.get_or_init(|| {
+            (0..RAW_PAGE).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect()
+        });
+        words[index % RAW_PAGE].store(raw, Ordering::Release);
+    }
+
+    fn get(&self, index: usize) -> usize {
+        self.0
+            .get(index / RAW_PAGE)
+            .and_then(std::sync::OnceLock::get)
+            .map_or(0, |words| words[index % RAW_PAGE].load(Ordering::Acquire))
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -284,6 +319,10 @@ pub(crate) struct HostHeap {
     /// of them all was 37.7 MB, written when the heap was made. Behind one
     /// lock, or (mac: `VICTORY_HEAP_LOCKS=1`) in pieces with a lock each.
     kept: Pieces<Held>,
+    /// The host resource each slot of [`HostHeap::kept`] holds (raw pointer,
+    /// 0 for none), written under its lock and read lock-free in hot draw
+    /// checks (`needs_remake`, `keep` empty fast-path).
+    kept_raw: RawHolds,
     /// Unordered views of textures left null by [`HostHeap::evict`]
     /// (`VICTORY_EVICT_HEAP_UAV`), made again by
     /// [`HostHeap::remake_unordered`] once shaders write through heaps.
@@ -495,6 +534,7 @@ impl HostHeap {
             left: Mutex::default(),
             ready: (0..count).map(|_| AtomicU64::new(0)).collect(),
             kept: Pieces::new((count + extra) as usize, split),
+            kept_raw: RawHolds::new((count + extra) as usize),
             nulled_unordered: Mutex::new(Vec::new()),
             next: Mutex::new((0, vec![false; extra as usize])),
             pairs: Mutex::new((count + extra, Vec::new())),
@@ -886,10 +926,18 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Kept) {
+        if resource.is_none() && self.kept_raw.get(index as usize) == 0 {
+            return;
+        }
         let split = self.kept.split();
         let old = self.kept.with(index as usize, |kept, at| {
             // A slot that held nothing and gets nothing is left alone (no page).
             let slot = kept.slot(at, resource.is_some())?;
+            if let (Some((old_buf, None)), Some((new_buf, None))) = (slot.as_ref(), &resource)
+                && windows::core::Interface::as_raw(old_buf) == windows::core::Interface::as_raw(new_buf)
+            {
+                return None;
+            }
             let old_widened = slot.as_ref().and_then(|(_, source)| match source {
                 Some(HeldSource::Widened(view, _)) => Some(view.clone()),
                 _ => None,
@@ -898,7 +946,11 @@ impl HostHeap {
                 Some(HeldSource::Widened(view, _)) => Some(view.clone()),
                 _ => None,
             });
+            let new_raw = resource
+                .as_ref()
+                .map_or(0, |(r, _)| windows::core::Interface::as_raw(r) as usize);
             let old = std::mem::replace(slot, resource);
+            self.kept_raw.set(index as usize, new_raw);
             self.note_widened(old_widened.as_ref(), false);
             self.note_widened(new_widened.as_ref(), true);
             #[cfg(feature = "diagnostics")]
@@ -1298,10 +1350,11 @@ impl HostHeap {
         if !for_draw || !(is_texture(view) || is_unordered_texture(view)) {
             return false;
         }
-        let held = self.kept.get(index as usize, |held| held.map(|(res, _)| windows::core::Interface::as_raw(res)));
-        let Some(held) = held else {
+        let raw = self.kept_raw.get(index as usize);
+        if raw == 0 {
             return true;
-        };
+        }
+        let held = raw as *mut std::ffi::c_void;
         is_placed_texture(view)
             && placed_texture(view).is_some_and(|p| {
                 let (View::Shader(r, _) | View::Unordered(r, ..)) = p else {
