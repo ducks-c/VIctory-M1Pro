@@ -140,6 +140,9 @@ pub(crate) struct Shadow {
     /// The last presented frame a view or a list asked for it
     /// ([`Shadow::touch`]), for [`release_idle`].
     used: AtomicU64,
+    /// The approximate time (ms, from [`NOW_MS`]) it was last asked for,
+    /// for [`release_stale`].
+    asked_ms: AtomicU64,
     /// mac: a view of a piece of a reservation or of a section's heap
     /// (`crate::alias_physical`, `VICTORY_ALIAS_PHYSICAL=gpu`): aliased, at
     /// `base` in the piece's or section's buffer, with `data` the title's own
@@ -745,6 +748,7 @@ impl Shadow {
         let frame = crate::queue::presented();
         if self.used.load(Ordering::Relaxed) != frame {
             self.used.store(frame, Ordering::Relaxed);
+            self.asked_ms.store(NOW_MS.load(Ordering::Relaxed), Ordering::Relaxed);
         }
     }
 
@@ -774,6 +778,7 @@ impl Shadow {
             slice,
             aliased: false,
             used: AtomicU64::new(crate::queue::presented()),
+            asked_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
             view: false,
             hold: None,
             reach: None,
@@ -814,6 +819,7 @@ impl Shadow {
             slice: None,
             aliased: true,
             used: AtomicU64::new(crate::queue::presented()),
+            asked_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
             view: false,
             hold: None,
             reach: None,
@@ -872,6 +878,7 @@ impl Shadow {
             slice: None,
             aliased: true,
             used: AtomicU64::new(crate::queue::presented()),
+            asked_ms: AtomicU64::new(NOW_MS.load(Ordering::Relaxed)),
             view: true,
             hold: Some(hold),
             reach: Some(reach),
@@ -3863,6 +3870,106 @@ fn release(frame: u64, want: u64) -> (usize, u64) {
     }
     // The copies' buffers go with the last layout naming them, on the
     // thread that rewrites it; these references go now.
+    drop(gone);
+    (count, bytes)
+}
+
+/// The time of the last [`release_stale`] pass (ms, from `resource::now_ms`),
+/// stamped onto touched copies without taking a clock per touch.
+static NOW_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds a copy goes unasked for before [`release_stale`] gives it up even
+/// while memory is plentiful (`VICTORY_STALE_COPIES`, default 120; `0` off).
+fn stale_seconds() -> Option<u64> {
+    static SECONDS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *SECONDS.get_or_init(|| {
+        let s = match std::env::var("VICTORY_STALE_COPIES") {
+            Ok(v) => v.trim().parse::<u64>().ok().unwrap_or(120),
+            Err(_) => 120,
+        };
+        (s > 0).then_some(s)
+    })
+}
+
+/// Once per presented frame, between submissions (`evict_unused`): the
+/// stamps' time moves on, and once a second the settled non-aliased copies
+/// nothing asked for in [`stale_seconds`] (and at least [`IDLE_FRAMES`]
+/// frames) go regardless of Wine's free-memory counter. Returns the copies
+/// and bytes given up.
+pub(crate) fn release_stale(frame: u64) -> (usize, u64) {
+    let Some(seconds) = stale_seconds() else {
+        return (0, 0);
+    };
+    let now_ms = crate::resource::now_ms();
+    NOW_MS.store(now_ms, Ordering::Relaxed);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if now_ms.saturating_sub(LAST.load(Ordering::Relaxed)) < 1000 {
+        return (0, 0);
+    }
+    LAST.store(now_ms, Ordering::Relaxed);
+    let min_ms = seconds.saturating_mul(1000);
+    let is_stale = |c: &Arc<Shadow>| {
+        !c.aliased
+            && frame.saturating_sub(c.used.load(Ordering::Relaxed)) >= IDLE_FRAMES
+            && now_ms.saturating_sub(c.asked_ms.load(Ordering::Relaxed)) >= min_ms
+    };
+    // Most passes find nothing: check under the readers' lock first.
+    let any = buffers_read()
+        .values()
+        .filter_map(|e| e.shadow.as_ref())
+        .any(&is_stale)
+        || LOOSE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(&is_stale);
+    if !any {
+        return (0, 0);
+    }
+    let tables = crate::memory::tables();
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers();
+        let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let stale_bufs: Vec<(u64, usize)> = map
+            .iter()
+            .filter_map(|(&k, e)| {
+                let c = e.shadow.as_ref()?;
+                (is_stale(c) && idle(c, tables, frame)).then_some(k)
+            })
+            .collect();
+        for key in stale_bufs {
+            if let Some(copy) = map.get_mut(&key).and_then(|e| e.shadow.take()) {
+                gone.push(copy);
+            }
+        }
+        let stale_loose: Vec<(u64, u64)> = loose
+            .iter()
+            .filter_map(|(&k, c)| (is_stale(c) && idle(c, tables, frame)).then_some(k))
+            .collect();
+        for key in stale_loose {
+            if let Some(copy) = loose.remove(&key) {
+                gone.push(copy);
+            }
+        }
+        if !gone.is_empty() {
+            changed();
+        }
+    }
+    let (count, bytes) = (gone.len(), gone.iter().map(|c| c.len).sum::<u64>());
+    if !gone.is_empty() {
+        let mut r = released();
+        if r.starts.len() > Released::CAP {
+            r.starts.clear();
+        }
+        r.starts.extend(gone.iter().map(|c| c.start));
+        tracing::info!(
+            copies = count,
+            mb = bytes / (1 << 20),
+            made_again = r.remade,
+            "host copies of title memory nothing asked for lately given up (stale)"
+        );
+    }
     drop(gone);
     (count, bytes)
 }

@@ -33,21 +33,26 @@ d VICTORY_METAL_BC_CASTS 1
 d VICTORY_ALPHA_LIGHT 0
 d VICTORY_NO_DEPTH_WRITE edc1cad8ffb79bc9
 d VICTORY_EXPOSURE_REALTIME 1
-# Skip far-reflection pass 6d7fe7745ab9c6d8 + VIctory-LITE slow compute hashes (02384a60fda6f2d0, 731a39171b568298)
-d VICTORY_SKIP_PIPELINES 6d7fe7745ab9c6d8,02384a60fda6f2d0,731a39171b568298
-# Skip no-BVH ray resolve, screen-probe ray activate, shadow rays & BVH mesh skinning
-d VICTORY_RAY_SKIP resolve,activate,shadow,skin
+# Restore indirect diffuse/in-scattering (731a39171b568298), GPU heap defrag (02384a60fda6f2d0),
+# and the fixed far-reflection pass (6d7fe7745ab9c6d8, fixed by VICTORY_HALVES_WHOLE_WAVE=1).
+d VICTORY_SKIP_PIPELINES ''
+# Skip no-BVH screen-probe ray activate, shadow rays & BVH mesh skinning (keep resolve for reflections)
+d VICTORY_RAY_SKIP activate,shadow,skin
 # Plane 0 (3D scene) CAS sharpening & dynamic anisotropy cap (UI overlay stays crisp native)
 d VICTORY_SHARPEN 0.55
 d VICTORY_MAX_ANISO 4
 
-# 16 GB unified memory stability & copy-back savings
-d VICTORY_ALIAS_BUFFERS 0
+# 16 GB unified memory: budget-capped UMA zero-copy aliasing (hot dynamic <=16 MB buffers up to 512 MB),
+# macOS kern.memorystatus_level copy release, empty texture heap trimming, and copy-back savings
+d VICTORY_ALIAS_BUFFERS 1
+d VICTORY_ALIAS_MAX_MB 512
+d VICTORY_ALIAS_MAX_REGION_MB 16
 d VICTORY_VIEW_INLINE all
 d VICTORY_GPU_BUDGET_MB 5500
 d VICTORY_RAM_LOW 0.20
 d VICTORY_RAM_FREE 0.25
-d VICTORY_RELEASE_COPIES 1
+d VICTORY_RELEASE_COPIES host:3.0:4.0
+d VICTORY_EVICT_EVERY 30
 d VICTORY_PLACED_NORMAL 1
 d VICTORY_DSTORAGE_RAM_ACCOUNTING 1
 d VICTORY_SMALL_LOOSE_WINDOWS 1
@@ -73,6 +78,7 @@ d VICTORY_HEAP_SYNC_FAST 1
 d VICTORY_TABLE_MEMO 1
 d VICTORY_LIST_FAST 1
 d VICTORY_NMT_COPIES 1
+d VICTORY_FLUSH_OVERLAPPING 1
 d VICTORY_DISPATCH_BATCH 1
 d VICTORY_JOIN_BARRIERS 1
 d VICTORY_COPY_BACK_SPANS 1
@@ -80,6 +86,7 @@ d VICTORY_VETTED_PAGES 1
 d VICTORY_OPENED_FAULTS 1
 d VICTORY_TEXTURE_READ_COALESCE 1
 d VICTORY_FLIGHTS 1
+d VICTORY_FLIGHTS_WITH alias,writes,uploads2
 d VICTORY_LANDER 0
 d VICTORY_DSTORAGE_ORDER 1
 

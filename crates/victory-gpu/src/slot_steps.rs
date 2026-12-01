@@ -205,6 +205,7 @@ mod lookups {
 
         /// Whether a slot or refresh step after one of its kind may skip its
         /// clock read.
+        #[allow(dead_code)]
         pub(crate) fn batching(&self) -> bool {
             self.mode != Mode::Off
         }

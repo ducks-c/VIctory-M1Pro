@@ -2242,35 +2242,33 @@ impl Host {
         lap(&mut part, Part::HeapSync);
         #[cfg(feature = "diagnostics")]
         drop(syncing);
-        // Textures heap-indexing shaders may read, uploaded first by a list
-        // of ours where their title memory changed.
-        let heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = runs
-            .iter()
-            .flat_map(|l| {
-                l.deferred()
-                    .copies
-                    .iter()
-                    .filter_map(|s| match s {
-                        Step::Heap(v) => Some(v.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        // And textures read through tables, uploaded by the same list.
-        let textures: Vec<_> = runs
-            .iter()
-            .flat_map(|l| {
-                l.deferred()
-                    .copies
-                    .iter()
-                    .filter_map(|s| match s {
-                        Step::Texture(staging, copy) => Some((staging.clone(), copy.clone())),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        // Textures heap-indexing shaders may read and textures read through
+        // tables, collected in one pass with heaps deduplicated by pointer so
+        // `walk_heap_textures` locks and scans each heap once per submission.
+        let mut heaps: Vec<std::sync::Arc<crate::bindless::Viewed>> = Vec::new();
+        let mut seen_heaps: Vec<usize> = Vec::new();
+        let mut textures: Vec<(
+            std::sync::Arc<crate::texture::Staging>,
+            std::sync::Arc<crate::resource::HostTexture>,
+        )> = Vec::new();
+        for l in runs {
+            let deferred = l.deferred();
+            for s in &deferred.copies {
+                match s {
+                    Step::Heap(v) => {
+                        let ptr = std::sync::Arc::as_ptr(v) as usize;
+                        if !seen_heaps.contains(&ptr) {
+                            seen_heaps.push(ptr);
+                            heaps.push(v.clone());
+                        }
+                    }
+                    Step::Texture(staging, copy) => {
+                        textures.push((staging.clone(), copy.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
         // mac: one upload list and one staging pool, reset per submission.
         if (!heaps.is_empty() || !textures.is_empty()) && self.beside_uploads(&beside) {
             self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Uploads);
@@ -4796,7 +4794,15 @@ impl HostList {
         let deferred = self.deferred();
         let steps = &deferred.copies;
         for (at, step) in steps.iter().enumerate() {
-            if let Some(gate) = gate.as_mut() {
+            // `beside_step` returns `None` for Refresh, Slot, Heap, and Texture
+            // steps: skipping the gate closure avoids per-step lock/atomic checks
+            // on tens of thousands of refresh and slot steps per frame.
+            if let Some(gate) = gate.as_mut()
+                && !matches!(
+                    step,
+                    Step::Refresh(..) | Step::Slot(..) | Step::Heap(_) | Step::Texture(..)
+                )
+            {
                 gate(step);
             }
             let kind = {
@@ -4812,13 +4818,12 @@ impl HostList {
                     Step::Texture(..) => S::Texture,
                 }
             };
-            // mac (`VICTORY_SLOT_STEPS`): a slot or refresh step after one of
-            // its kind reads no clock (it uses none but the kind's sum, the
-            // same either way).
+            // Consecutive slot or refresh steps only contribute to their kind's
+            // cumulative total, so skip redundant Rosetta clock syscalls between
+            // them even while a prior flight is running (`gate.is_some()`).
             let started = match last {
                 Some((from, was))
                     if was as u8 == kind as u8
-                        && slots.batching()
                         && !cfg!(feature = "diagnostics")
                         && matches!(kind, crate::serial_clocks::Step::Slot | crate::serial_clocks::Step::Refresh) =>
                 {
@@ -5171,6 +5176,9 @@ struct Batch {
     /// clean copies made while the submission left still runs and that its
     /// landing may tell, set aside ([`Batch::replay`]).
     stash: Stashed,
+    /// Last `(shadow_key, address, end)` accepted by [`Batch::add_now`], to
+    /// skip consecutive identical refresh asks without hashing or range scans.
+    last_added: (usize, usize, usize),
 }
 
 /// mac (E2c): [`Batch::stash`]; asks never looked at again are counted
@@ -5430,6 +5438,9 @@ impl Batch {
             self.replay();
         }
         let (key, end) = (std::sync::Arc::as_ptr(shadow) as usize, address + len);
+        if self.last_added == (key, address, end) && len > 0 {
+            return;
+        }
         // Title memory that is the copy's own: nothing to copy, ever.
         if shadow.is_aliased() && len > 0 {
             self.zero_copy.entry(key).or_default().insert(address, end, JOIN);
@@ -5438,12 +5449,14 @@ impl Batch {
         // views and page tables reach (~9,000), a few of them written.
         // mac: but while the submission left still runs beside this one, a
         // clean copy its landing may tell stays, for after its finish
-        // (`crate::flights::asked`, `unwaited::flights::landing`).
+        // (`crate::flights::asked`, `unwaited::flights::landing`). When the
+        // copy is already dirty (`!clean`), `flights::asked` is always true,
+        // so skip the thread-local landing check completely.
         let clean = shadow.clean();
-        if !unwaited::flights::with_landing(|beside| crate::flights::asked(clean, beside, address, len)) {
-            return;
-        }
         if clean {
+            if !unwaited::flights::with_landing(|beside| crate::flights::asked(true, beside, address, len)) {
+                return;
+            }
             unwaited::flights::kept_clean();
             // mac (E2c): set aside, looked at again after its finish.
             if unwaited::flights::with_uploads2() {
@@ -5465,6 +5478,7 @@ impl Batch {
                 crate::copystat::add(crate::copystat::C::Skipped, 1);
                 crate::copystat::add(crate::copystat::C::SkippedBytes, (end - address) as u64);
             }
+            self.last_added = (key, address, end);
             return;
         }
         // From ScarlettMac 4921b7e6 (`VICTORY_SYNC_EPOCH=1`): a range no
@@ -5494,11 +5508,13 @@ impl Batch {
         for (from, to) in todo {
             self.refreshes[i].1.insert(from, to, JOIN);
         }
+        self.last_added = (key, address, end);
     }
 
     /// Before a step that may write any title memory: pending refreshes are
     /// done first, and copies are checked again after it.
     fn title_written(&mut self) {
+        self.last_added = (0, 0, 0);
         self.flush();
         self.current.clear();
         self.extents.clear();
@@ -5512,6 +5528,7 @@ impl Batch {
     // it says so, the copy makes everything due again, as it may change
     // bytes any copy holds.
     fn title_copied(&mut self, at: usize, len: usize) {
+        self.last_added = (0, 0, 0);
         // mac (E2c): what was set aside goes first, as it was asked first.
         self.replay();
         if crate::watch::aliased(at, len) {
@@ -5574,6 +5591,7 @@ impl Batch {
 
     /// Does the refreshes; returns the bytes copied.
     fn flush(&mut self) -> usize {
+        self.last_added = (0, 0, 0);
         // mac (E2c): with the asks set aside that were told.
         self.replay();
         self.pending.clear();
@@ -7188,7 +7206,7 @@ pub(crate) fn release_retired() {
 /// Drops `what` on a thread of its own: releasing a D3D12 resource is a
 /// kernel call (~5 % of a world frame on the title's submitting thread,
 /// run perf1). Only for objects no GPU work in flight uses.
-fn release_later(what: Box<dyn std::any::Any + Send>) {
+pub(crate) fn release_later(what: Box<dyn std::any::Any + Send>) {
     type Release = std::sync::mpsc::Sender<Box<dyn std::any::Any + Send>>;
     static RELEASE: OnceLock<Release> = OnceLock::new();
     let release = RELEASE.get_or_init(|| {

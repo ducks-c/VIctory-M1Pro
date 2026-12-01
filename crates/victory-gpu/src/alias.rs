@@ -279,6 +279,8 @@ pub fn enabled() -> bool {
         let on = decide_enabled(asked, rosetta, warp) && split.is_some() && !flights;
         if on {
             tracing::info!(
+                max_total_mb = max_total_bytes().map(|b| b >> 20),
+                max_region_mb = max_region_bytes().map(|b| b >> 20),
                 "VICTORY_ALIAS_BUFFERS: read-write title memory committed in 64 KiB pages shares its pages with host \
                  buffers (mach_vm_remap, VIctory-macOS #207, #322): title buffers there are neither copied nor copied \
                  back; shaders' writes there mark the other trackers without opening guards (fault tracking {}); \
@@ -859,19 +861,63 @@ pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
     alias_locked(base, len, preserve_contents)
 }
 
+/// Optional cap on total live aliased bytes (`VICTORY_ALIAS_MAX_MB`, in MiB;
+/// unset or `0` = uncapped). Keeps wired Apple Silicon GPU memory bounded on
+/// 16 GB machines while hot dynamic buffers still run zero-copy.
+fn max_total_bytes() -> Option<u64> {
+    static MAX: OnceLock<Option<u64>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_ALIAS_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb << 20)
+    })
+}
+
+/// Optional cap on a single aliased region's size (`VICTORY_ALIAS_MAX_REGION_MB`,
+/// in MiB; unset or `0` = uncapped). Leaves huge static asset arenas swappable
+/// so a tight `VICTORY_ALIAS_MAX_MB` budget serves hot dynamic buffers first.
+fn max_region_bytes() -> Option<usize> {
+    static MAX: OnceLock<Option<usize>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_ALIAS_MAX_REGION_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb << 20)
+    })
+}
+
+/// Whether an allocation of `len` bytes fits within the configured alias caps
+/// given `current_bytes` already aliased.
+fn within_alias_budget(len: usize, current_bytes: u64, max_total: Option<u64>, max_region: Option<usize>) -> bool {
+    if let Some(limit) = max_region
+        && len > limit
+    {
+        return false;
+    }
+    if let Some(limit) = max_total
+        && current_bytes.saturating_add(len as u64) > limit
+    {
+        return false;
+    }
+    true
+}
+
 /// Mac, log only (upstream VIctory-macOS PR #598, 11387edd): whether the
 /// buffer D3DMetal mapped for an alias starts inside a 16 KiB host page.
 /// D3DMetal places buffers inside bigger ones at 256-byte steps once small
 /// ones are alive (an M1 Max probe there: 47 of 48 mid-page). The remap
 /// below maps whole pages from the page holding `gpu_mem`, so the GPU would
 /// then see the title's bytes shifted by the offset, and the title's last
-/// `offset` bytes would share memory past the buffer. Warns at the 1st, 2nd,
-/// 4th, ... such buffer; none means this Mac is not hit.
-fn note_mid_page(gpu_mem: *mut u8, base: usize, len: usize) {
+/// `offset` bytes would share memory past the buffer. Returns `true` when
+/// misaligned so the caller refuses the remap instead of corrupting memory.
+fn note_mid_page(gpu_mem: *mut u8, base: usize, len: usize) -> bool {
     const HOST_PAGE: usize = 16 << 10;
     let offset = gpu_mem as usize % HOST_PAGE;
     if offset == 0 {
-        return;
+        return false;
     }
     static MID_PAGE: AtomicU64 = AtomicU64::new(0);
     let n = MID_PAGE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -882,9 +928,10 @@ fn note_mid_page(gpu_mem: *mut u8, base: usize, len: usize) {
             base = format_args!("{base:#x}"),
             len,
             aliased = TOTALS[0].load(Ordering::Relaxed),
-            "an aliased title buffer's D3DMetal buffer starts inside a 16 KiB page: the GPU sees its bytes shifted (upstream #598)"
+            "an aliased title buffer's D3DMetal buffer starts inside a 16 KiB page: refusing remap and falling back to host copy (upstream #598)"
         );
     }
+    true
 }
 
 /// [`alias_region`], under [`LOCK`].
@@ -893,6 +940,10 @@ fn alias_locked(base: usize, len: usize, preserve_contents: bool) -> bool {
         return false;
     };
     if base == 0 || len < PAGE || !base.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
+        return false;
+    }
+    let (_, current_bytes) = crate::shadow::aliased_totals();
+    if !within_alias_budget(len, current_bytes, max_total_bytes(), max_region_bytes()) {
         return false;
     }
     let Some(end) = base.checked_add(len) else {
@@ -909,7 +960,10 @@ fn alias_locked(base: usize, len: usize, preserve_contents: bool) -> bool {
         tracing::warn!(base = format_args!("{base:#x}"), len, "no host buffer to alias title memory onto; keeping plain memory");
         return false;
     };
-    note_mid_page(gpu_mem, base, len);
+    if note_mid_page(gpu_mem, base, len) {
+        TOTALS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     // SAFETY: `base` and `gpu_mem` are `len`-byte owned mappings.
     unsafe {
         if preserve_contents {
@@ -1543,5 +1597,15 @@ mod tests {
         assert_ne!(unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) }, 0);
         // SAFETY: querying device health.
         assert!(unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn alias_budget_enforces_region_and_total_caps() {
+        let mb = 1usize << 20;
+        assert!(within_alias_budget(4 * mb, 0, None, None));
+        assert!(within_alias_budget(16 * mb, 0, Some(512 * mb as u64), Some(16 * mb)));
+        assert!(!within_alias_budget(17 * mb, 0, Some(512 * mb as u64), Some(16 * mb)));
+        assert!(within_alias_budget(16 * mb, 496 * mb as u64, Some(512 * mb as u64), Some(16 * mb)));
+        assert!(!within_alias_budget(16 * mb, 497 * mb as u64, Some(512 * mb as u64), Some(16 * mb)));
     }
 }

@@ -491,6 +491,17 @@ static FREE: Mutex<Free> = Mutex::new(Free(Vec::new()));
 #[cfg(windows)]
 const KEPT: usize = 32;
 
+/// Drains idle pooled readback buffers and retires them through
+/// [`crate::host::retire_all`] so D3DMetal `bury_lag` is respected.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    let mut evicted: Vec<ID3D12Resource> = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        free.0.drain(..).map(|(_, buf, _)| buf).collect()
+    };
+    crate::host::retire_many(&mut evicted);
+}
+
 /// A read-back buffer of `bytes` and its mapping: a free one, or new.
 #[cfg(windows)]
 fn read_back_buffer(host: &crate::host::Host, bytes: u64) -> Option<(ID3D12Resource, usize)> {

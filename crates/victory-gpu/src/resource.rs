@@ -1889,7 +1889,7 @@ fn made(r: &Resource) -> Option<std::sync::Arc<HostTexture>> {
 
 /// Milliseconds since the first call: host textures' use stamps.
 #[cfg(windows)]
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
@@ -2084,6 +2084,26 @@ fn capped_world_mip(desc: &ResourceDesc) -> u32 {
     first
 }
 
+/// Without memory pressure, [`evict_unused`] runs its full texture walk once
+/// in `VICTORY_EVICT_EVERY` presented frames (30 unless set; 1 is every frame)
+/// and runs every frame under budget or RAM pressure (from VIctory-macOS #1008
+/// / `72dceb3a`). Between full walks, heap-read textures are still stamped
+/// every frame via [`stamp_only`].
+#[cfg(windows)]
+fn evict_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_EVICT_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(30)
+            .max(1)
+    })
+}
+
+#[cfg(windows)]
+static WHOLE_PASS_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 #[cfg(windows)]
 pub(crate) fn evict_unused() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2101,14 +2121,13 @@ pub(crate) fn evict_unused() {
         let last = Some(LAST_FULL.load(Relaxed)).filter(|&at| at != u64::MAX);
         if !crate::nmt_tex::full_due(now, last, SHORT.load(Relaxed), crate::nmt_tex::evict_ms()) {
             stamp_only(frame, now);
+            let _ = crate::shadow::release_idle(frame, 0);
+            let _ = crate::shadow::release_stale(frame);
             return;
         }
         LAST_FULL.store(now, Relaxed);
     }
     let t = clock();
-    if t.is_some() {
-        crate::nmt_tex::add(C::EvictFull, 1);
-    }
     let over = crate::host::video_memory().map_or(0, |[(used, budget), _]| {
         let budget = budget_mb(budget);
         // Free space in the heaps of textures takes the card's memory but
@@ -2119,11 +2138,34 @@ pub(crate) fn evict_unused() {
     let t = since(C::EvictVideoNs, t);
     let ram = ram_over();
     since(C::EvictRamNs, t);
-    evict(frame, now_ms(), over.max(ram));
+    // Free empty 64 MiB placed texture heaps first (retaining 1 spare heap when
+    // not under pressure so normal allocations avoid churn, 0 under pressure).
+    let trimmed = crate::placement::trim_empty(ram.max(over), usize::from(ram == 0 && over == 0));
+    let ram_left = ram.saturating_sub(trimmed);
+    let pressure = over.max(ram_left);
+    let now = now_ms();
+    let last_whole = WHOLE_PASS_IN.load(Relaxed);
+    let whole_due = paced
+        || pressure > 0
+        || last_whole == u64::MAX
+        || frame.saturating_sub(last_whole) >= evict_every();
+    if whole_due {
+        WHOLE_PASS_IN.store(frame, Relaxed);
+        if t.is_some() {
+            crate::nmt_tex::add(C::EvictFull, 1);
+        }
+        evict(frame, now, pressure);
+    } else {
+        stamp_only(frame, now);
+    }
     // Host copies of title memory take the same memory and textures give
-    // back only part of it: the idle ones go too.
+    // back only part of it: the idle and stale ones go too.
     let t = clock();
-    let (released, _) = crate::shadow::release_idle(frame, ram);
+    let (released, _) = crate::shadow::release_idle(frame, ram_left);
+    let _ = crate::shadow::release_stale(frame);
+    if over > 0 || ram > 0 {
+        crate::texback::trim_idle();
+    }
     since(C::EvictIdleNs, t);
     // mac (`evict`): short of memory, the next frame's pass is full too.
     if paced {
@@ -2486,8 +2528,13 @@ fn evict(frame: u64, now: u64, over: u64) -> (u64, u64) {
     crate::placed_read::note_reads(&slots);
     let read = crate::descriptor::read_textures(&slots);
     let t = since(C::EvictReadsNs, t);
-    // mac (`VICTORY_NMT_TEX=evict`): the use stamps' table made in the walk.
-    let candidates = if crate::nmt_tex::evict() { candidates_noting() } else { candidates() };
+    // mac (`VICTORY_NMT_TEX=evict` / `VICTORY_EVICT_EVERY`): keep `STAMP_TABLE`
+    // fresh in the same walk so between-pass `stamp_only` hits O(read).
+    let candidates = if crate::nmt_tex::evict() || evict_every() > 1 {
+        candidates_noting()
+    } else {
+        candidates()
+    };
     let t = since(C::EvictWalkNs, t);
     let out = evict_among(&candidates, &read, frame, now, over);
     since(C::EvictGiveNs, t);

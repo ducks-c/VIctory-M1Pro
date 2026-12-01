@@ -205,6 +205,43 @@ pub(crate) fn free_bytes() -> u64 {
     h.heaps.iter().flat_map(|h| h.free.values()).sum()
 }
 
+/// Retires whole empty heaps toward a unified memory deficit (or down to
+/// `keep_spare` empty heaps when called opportunistically) and returns their
+/// bytes. Pending ranges remain occupied while someone holds them.
+pub(crate) fn trim_empty(bytes: u64, keep_spare: usize) -> u64 {
+    let empty = {
+        let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(heaps) = heaps.as_mut() else { return 0 };
+        heaps.reap();
+        let total_empty = heaps.heaps.iter().filter(|h| h.free.get(&0) == Some(&HEAP)).count();
+        let max_by_spare = total_empty.saturating_sub(keep_spare);
+        let mut remaining = if bytes > 0 {
+            (bytes.div_ceil(HEAP) as usize).max(max_by_spare)
+        } else {
+            max_by_spare
+        };
+        if remaining == 0 {
+            return 0;
+        }
+        heaps
+            .heaps
+            .extract_if(.., |heap| {
+                if remaining == 0 || heap.free.get(&0) != Some(&HEAP) {
+                    return false;
+                }
+                remaining -= 1;
+                true
+            })
+            .map(|heap| heap.heap)
+            .collect::<Vec<_>>()
+    };
+    let retired = empty.len() as u64 * HEAP;
+    if !empty.is_empty() {
+        crate::host::release_later(Box::new(empty));
+    }
+    retired
+}
+
 /// Heaps of textures held, and their used and free bytes (after freeing
 /// what nothing holds now), for the statistics line.
 pub(crate) fn stats() -> (usize, u64, u64) {
