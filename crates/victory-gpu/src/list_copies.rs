@@ -145,6 +145,7 @@ impl Copies {
     /// # Safety
     ///
     /// As for [`Copies::get`].
+    #[allow(dead_code)]
     pub(crate) unsafe fn held<'a>(&self, resource: This) -> Option<CopyRef<'a>> {
         let &(seen, at) = self.by_title.get(&(resource as usize))?;
         if seen != crate::resource::host_gen(resource) {

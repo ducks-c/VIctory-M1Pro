@@ -867,12 +867,11 @@ extern "system" fn present(
     }
     #[cfg(windows)]
     if let Some(&resource) = found.get(shown).and_then(|p| p.first())
-        && let Some(texture) = crate::resource::host_resource(resource)
+        && let Some(picture) = crate::resource::host_copy(resource)
         && let Some(host) = crate::host::host()
     {
         const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
+        let state = picture.state.swap(COPY_SOURCE, Ordering::Relaxed);
         // The other plane's first resource, blended over the picture unless
         // `VICTORY_PRESENT_COMPOSITE=0` (#15: the 4K UI on Series S).
         let other = (found.len() == 2)
@@ -882,16 +881,16 @@ extern "system" fn present(
             .and_then(crate::resource::host_copy);
         // Keep the overlay copy and its state together as for the picture:
         // eviction can replace the title resource's cached copy at any time.
-        let overlay_state = other.as_ref().map(|copy| copy.state.swap(COPY_SOURCE, Relaxed));
+        let overlay_state = other.as_ref().map(|copy| copy.state.swap(COPY_SOURCE, Ordering::Relaxed));
         let overlay = other.as_ref().zip(overlay_state).map(|(copy, before)| (&copy.texture, before));
-        let shown = host.present(&texture, state, overlay, frame);
+        let shown = host.present(&picture.texture, state, overlay, frame);
         if let Some((copy, before)) = other.as_ref().zip(overlay_state) {
-            copy.state.store(before, Relaxed);
+            copy.state.store(before, Ordering::Relaxed);
         }
-        crate::resource::host_transition(resource, state);
+        picture.state.store(state, Ordering::Relaxed);
         // The frame recorder's end of a frame (`VICTORY_RECORD`): the
         // picture is in `state` again.
-        crate::replay::record::present(frame, Some((&texture, state)), drawn);
+        crate::replay::record::present(frame, Some((&picture.texture, state)), drawn);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, state, shown);
         #[cfg(not(feature = "diagnostics"))]

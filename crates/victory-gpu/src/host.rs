@@ -1405,6 +1405,31 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
+#[derive(Default)]
+struct SlotHasher(u64);
+
+impl std::hash::Hasher for SlotHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+}
+
+type SlotSet = std::collections::HashSet<(usize, u32), std::hash::BuildHasherDefault<SlotHasher>>;
+
 /// Asked for every texture a draw reads: hashed as [`SlotHasher`] does, not
 /// with SipHash (these sets and maps are a list's own; the per-list sets of
 /// [`Deferred`] are too).
@@ -3616,6 +3641,7 @@ impl HostList {
 
     /// [`HostList::host_copy`]'s answer if the list has one that still
     /// stands, without asking the resource (nothing is made).
+    #[allow(dead_code)]
     pub(crate) fn host_copy_held(
         &self,
         resource: crate::object::This,
@@ -5665,34 +5691,36 @@ impl Batch {
             let key = std::sync::Arc::as_ptr(&shadow) as usize;
             let (start, len) = shadow.range();
             let (before, mut spent) = (total, 0);
-            let mut have_entry = None;
-            for (from, to) in ranges.iter() {
-                let started = std::time::Instant::now();
-                let copied = refresh(&shadow, from, to - from, self.early);
-                let us = started.elapsed().as_micros() as u64;
-                spent += us;
-                #[cfg(feature = "diagnostics")]
-                {
-                    counted.range(from, to - from, us, 0);
-                    self.summary
-                        .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
-                }
-                total_us = total_us.wrapping_add(us);
-                crate::memory_kinds::refreshed(from, copied, us);
-                total += copied;
-                let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
+            let mut ranges_iter = ranges.iter().peekable();
+            if ranges_iter.peek().is_some() {
                 // The copy's memory joins the index as its first range
                 // joins `current`: a later title copy reaches it by its
                 // bytes.
-                let have = have_entry.get_or_insert_with(|| match self.current.entry(key) {
+                let (_, have) = match self.current.entry(key) {
                     std::collections::hash_map::Entry::Vacant(vacant) => {
                         self.extents
                             .flushed(key, start as usize, (start + len) as usize);
-                        &mut vacant.insert((shadow.clone(), Default::default())).1
+                        vacant.insert((shadow.clone(), Default::default()))
                     }
-                    std::collections::hash_map::Entry::Occupied(occupied) => &mut occupied.into_mut().1,
-                });
-                have.insert(from, to, 0);
+                    std::collections::hash_map::Entry::Occupied(occupied) => occupied.into_mut(),
+                };
+                for (from, to) in ranges_iter {
+                    let started = std::time::Instant::now();
+                    let copied = refresh(&shadow, from, to - from, self.early);
+                    let us = started.elapsed().as_micros() as u64;
+                    spent += us;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        counted.range(from, to - from, us, 0);
+                        self.summary
+                            .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
+                    }
+                    total_us = total_us.wrapping_add(us);
+                    crate::memory_kinds::refreshed(from, copied, us);
+                    total += copied;
+                    let (from, to) = taken(from, to, (start as usize, (start + len) as usize));
+                    have.insert(from, to, 0);
+                }
             }
             if total > before {
                 self.copied.0 += 1;

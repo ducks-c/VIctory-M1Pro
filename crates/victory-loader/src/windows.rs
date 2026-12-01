@@ -185,7 +185,7 @@ fn map_dll(
 /// would require separate canonicalization as future defense in depth.
 fn is_simple_title_dll_name(name: &str) -> bool {
     let mut components = Path::new(name).components();
-    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+    matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
 }
 
 /// Look for an exact path first, then handle case-sensitive volumes.

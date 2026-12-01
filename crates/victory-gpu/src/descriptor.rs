@@ -975,7 +975,9 @@ const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// (`VICTORY_VIEW_INLINE`). Always counted, so that both sides of an A/B
 /// show them: a free lock costs one try, as before.
 static VIEWS_METER: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+#[allow(dead_code)]
 const READ_WAITS: usize = 0;
+#[allow(dead_code)]
 const WRITE_WAITS: usize = 2;
 const NEW_ENTRIES: usize = 4;
 const AS_ENTRIES: usize = 5;
@@ -1248,19 +1250,6 @@ fn views_current_into(records: &[[u32; 3]], out: &mut Vec<bool>) {
                 views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
             }
     }));
-}
-
-/// Whether the record at `handle` names a current entry of the view table
-/// (not a view named whole), without the table's lock: the view it names
-/// is then the one it named when the entry was made.
-#[cfg(windows)]
-pub(crate) fn names_current_entry(handle: u64) -> bool {
-    if handle == 0 {
-        return false;
-    }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    tag == VIEW_TAG && generation >> KIND_SHIFT == 0 && view_gen_current(i, generation)
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive),
