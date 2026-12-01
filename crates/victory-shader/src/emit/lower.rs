@@ -2768,6 +2768,17 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// `byte` with its two low bits cleared, as the console's dword
+    /// accesses ignore them (RDNA2 ISA 7: the two LSBs of the final address
+    /// are ignored to force dword alignment). A constant is folded.
+    fn align4(&mut self, byte: V) -> V {
+        if let Some(k) = self.s.m.int_value(byte) {
+            return if k & 3 == 0 { byte } else { self.s.m.i32(k as u32 & !3) };
+        }
+        let mask = self.s.m.i32(!3);
+        self.s.m.bin(self.cur, Bin::And, byte, mask)
+    }
+
     fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -4888,6 +4899,10 @@ impl<'a> Lower<'a> {
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
+        }
+        if super::vmem_align4() {
+            // The console drops the two low bits of the final address.
+            addr = self.align4(addr);
         }
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.

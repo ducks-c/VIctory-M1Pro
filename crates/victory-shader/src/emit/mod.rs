@@ -618,6 +618,16 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
+/// Whether dword-or-wider `buffer_load_*`/`buffer_store_*` and scalar
+/// buffer loads clear the two low bits of their byte address, as the console
+/// does in DWORD alignment mode (RDNA2 ISA 7 and 8.1.7). On unless
+/// `VICTORY_VMEM_ALIGN4=0`. Ported from trustno1-coder/VIctory-NVIDIA
+/// 844200e93.
+pub fn vmem_align4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
