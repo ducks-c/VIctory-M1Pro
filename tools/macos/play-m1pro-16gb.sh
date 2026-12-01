@@ -25,10 +25,10 @@ if [ -z "${VICTORY_GAME_EXE:-}" ]; then
     fi
 fi
 
-# Display & visuals (720p output + 0.5 render scale + CAS sharpening for max 16 GB FPS & ~500 MB less RT VRAM;
-# for 1080p override: VICTORY_OUTPUT=1920x1080 VICTORY_PRESENT_MAX=1920x1080)
-d VICTORY_OUTPUT 1280x720
-d VICTORY_PRESENT_MAX 1280x720
+# Display & visuals (1080p output + 0.5 render scale + CAS sharpening;
+# for faster 720p override: VICTORY_OUTPUT=1280x720 VICTORY_PRESENT_MAX=1280x720)
+d VICTORY_OUTPUT 1920x1080
+d VICTORY_PRESENT_MAX 1920x1080
 d VICTORY_RENDER_SCALE 0.5
 d VICTORY_AMBIENT_FLOOR 0.45
 d VICTORY_AMBIENT_SKY 0.36,0.01,0.4
@@ -119,8 +119,8 @@ if [ -z "${VICTORY_PATCH_WIDE+x}" ] && [ -f "$REPO_ROOT/wide-sites.txt" ]; then
     export VICTORY_PATCH_WIDE="$REPO_ROOT/wide-sites.txt"
 fi
 
-# Intro/logo Bink skip toggle (VICTORY_SKIP_BINK=1 skips non-looping videos; =all skips menu loops too)
-d VICTORY_SKIP_BINK 0
+# Intro/logo Bink skip toggle (default: 1 skips non-looping intro videos; 0 plays them; all skips menu loops too)
+d VICTORY_SKIP_BINK 1
 
 # Auto-advance start screens cleanly; stops automatically before the world loads.
 d VICTORY_KEYS "menu:Enter"
