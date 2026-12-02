@@ -2234,10 +2234,30 @@ impl Host {
         let syncing = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::SyncHeapsUs);
         // mac: beside a submission still running only as the rounds ahead
         // sync (`VICTORY_ASYNC_HEAP_SYNC=1`).
-        if !crate::descriptor::ahead::on() {
-            self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Heaps);
+        // With `VICTORY_HEAP_SYNC_GATE=1`, skip full `sync_heaps()` on
+        // submissions whose lists have no heap-indexing (`Step::Heap`) pipelines
+        // (tabled slots were already mirrored on recording threads).
+        static HEAP_SYNC_GATE: OnceLock<bool> = OnceLock::new();
+        let gate_sync = *HEAP_SYNC_GATE.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_HEAP_SYNC_GATE");
+            if on {
+                tracing::info!("VICTORY_HEAP_SYNC_GATE=1: gating sync_heaps() on submissions with heap-indexing lists");
+            }
+            on
+        });
+        let needs_heap_sync = !gate_sync
+            || runs.iter().any(|l| {
+                l.deferred()
+                    .copies
+                    .iter()
+                    .any(|s| matches!(s, Step::Heap(_)))
+            });
+        if needs_heap_sync {
+            if !crate::descriptor::ahead::on() {
+                self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Heaps);
+            }
+            crate::descriptor::sync_heaps();
         }
-        crate::descriptor::sync_heaps();
         lap(&mut part, Part::HeapSync);
         #[cfg(feature = "diagnostics")]
         drop(syncing);
