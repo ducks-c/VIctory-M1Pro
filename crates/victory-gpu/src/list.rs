@@ -747,16 +747,24 @@ fn read_only_transition(b: &Barrier) -> bool {
     b.kind == 0 && read_only((b.second >> 32) as u32) && read_only(b.last as u32)
 }
 
+/// Whether redundant global `UAV_BARRIER(NULL)` and indirect-batch resets are
+/// filtered on non-UAV buffer/texture barriers (`VICTORY_BARRIER_FILTER=0`
+/// restores unconditional `UAV_BARRIER(NULL)` and `count_order()`).
+#[cfg(windows)]
+fn barrier_filter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BARRIER_FILTER").is_none_or(|v| v != "0"))
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
-        // A run of hoisted clamps of indirect dispatches ends here.
-        list.count_order();
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        let filter = barrier_filter();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("barrier kinds {:?}", barriers.iter().map(|b| b.kind).collect::<Vec<_>>()));
         let mut host: Vec<Barrier> = barriers
@@ -764,13 +772,58 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // wait for earlier shader writes only when a buffer barrier actually
+        // orders UAV access (UAV barrier, or a completed transition touching
+        // `D3D12_RESOURCE_STATE_UNORDERED_ACCESS = 0x8`).
         let on_buffer = |b: &Barrier| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         };
-        let buffer_barrier = barriers.iter().any(on_buffer);
+        let buffer_uav = barriers.iter().any(|b| {
+            if !on_buffer(b) {
+                return false;
+            }
+            if !filter {
+                return true;
+            }
+            match b.kind {
+                2 => true,
+                0 if b.flags & 1 == 0 => {
+                    let before = (b.second >> 32) as u32;
+                    let after = b.last as u32;
+                    (before | after) & 0x8 != 0
+                }
+                _ => false,
+            }
+        });
         let global_uav = barriers.iter().any(|b| b.kind == 2 && b.first.is_null());
-        if buffer_barrier {
+        // Split hoisted indirect clamp / dispatch batches only when the barrier
+        // can order buffer writes (not on pure texture transitions or read-only
+        // buffer transitions).
+        let syncs_buffers = if !filter {
+            true
+        } else {
+            buffer_uav
+                || global_uav
+                || barriers.iter().any(|b| match b.kind {
+                    1 => {
+                        b.first.is_null()
+                            || crate::resource::buffer_bytes(b.first).is_some()
+                            || (b.second != 0
+                                && crate::resource::buffer_bytes(b.second as This).is_some())
+                    }
+                    0 if b.flags & 1 == 0 => {
+                        !b.first.is_null()
+                            && crate::resource::buffer_bytes(b.first).is_some()
+                            && (((b.second >> 32) as u32 & 0x400 != 0) // COPY_DEST
+                                || (b.last as u32 & 0x200 != 0)) // INDIRECT_ARGUMENT
+                    }
+                    _ => false,
+                })
+        };
+        if syncs_buffers {
+            list.count_order();
+        }
+        if buffer_uav {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             {
@@ -801,7 +854,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.barriers(host) };
         }
-        if buffer_barrier || global_uav {
+        if buffer_uav || global_uav {
             list.sync_widened();
         }
     }
