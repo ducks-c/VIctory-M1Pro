@@ -52,7 +52,7 @@ pub(crate) type Write<S> = (Arc<S>, usize, usize);
 /// Census updates of a heap sync pass entered under one hold of the lock.
 /// A pass is up to 2,048 slots; a hold of this many keeps the title's
 /// threads waiting for it some tens of microseconds at most.
-pub(crate) const BATCH: usize = 256;
+pub(crate) const BATCH: usize = 64;
 
 /// The census's unordered ranges alone, with their copies, kept under the
 /// census lock where its range counts change (`bindless::Inner::count`).

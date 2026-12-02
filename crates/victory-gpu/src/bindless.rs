@@ -679,12 +679,21 @@ impl Inner {
             return;
         }
         let mut changed = false;
-        if let Some(old) = self.slots.remove(&index) {
-            changed |= self.count(&old, false);
-        }
-        if let Some(seen) = seen {
-            changed |= self.count(&seen, true);
-            self.slots.insert(index, seen);
+        match seen {
+            Some(new_seen) => {
+                if self.slots.get(&index).is_some_and(|existing| same_seen(existing, &new_seen)) {
+                    return;
+                }
+                changed |= self.count(&new_seen, true);
+                if let Some(old) = self.slots.insert(index, new_seen) {
+                    changed |= self.count(&old, false);
+                }
+            }
+            None => {
+                if let Some(old) = self.slots.remove(&index) {
+                    changed |= self.count(&old, false);
+                }
+            }
         }
         // Told before the census lock goes.
         if changed {
@@ -1153,7 +1162,7 @@ fn walk_heap_textures(
 struct Recent {
     heap: std::sync::Weak<Viewed>,
     generation: u64,
-    textures: Vec<(usize, Arc<crate::resource::HostTexture>, Option<Arc<crate::texture::Staging>>)>,
+    textures: Vec<(usize, std::sync::Weak<crate::resource::HostTexture>, Option<std::sync::Weak<crate::texture::Staging>>)>,
 }
 
 static RECENT: Mutex<Vec<Recent>> = Mutex::new(Vec::new());
@@ -1197,7 +1206,8 @@ fn reuse_heap_textures(
                         .keys()
                         .filter_map(|&r| {
                             let texture = crate::resource::made_copy(r as This)?;
-                            (texture.used_recently() && !texture.host_written.load(Relaxed)).then_some((r, texture, None))
+                            (texture.used_recently() && !texture.host_written.load(Relaxed))
+                                .then(|| (r, Arc::downgrade(&texture), None))
                         })
                         .collect()
                 };
@@ -1216,22 +1226,28 @@ fn reuse_heap_textures(
                 }
             }
         };
-        for (r, texture, staging) in recent[at].textures.iter_mut() {
+        for (r, texture_w, staging_w) in recent[at].textures.iter_mut() {
             if !done.insert(*r) {
                 continue;
             }
+            let Some(texture) = texture_w.upgrade() else {
+                continue;
+            };
             if !texture.used_recently() || texture.host_written.load(Relaxed) {
                 continue;
             }
-            let staging = match staging {
-                Some(s) => s.clone(),
+            let staging = match staging_w.as_ref().and_then(std::sync::Weak::upgrade) {
+                Some(s) => s,
                 None => match crate::texture::staging(*r as This, &texture.texture) {
-                    Some(s) => staging.insert(s).clone(),
+                    Some(s) => {
+                        *staging_w = Some(Arc::downgrade(&s));
+                        s
+                    }
                     None => continue,
                 },
             };
             if staged.insert(Arc::as_ptr(&staging)) {
-                work.push((staging, texture.clone()));
+                work.push((staging, texture));
             }
         }
     }

@@ -64,6 +64,113 @@ pub(crate) mod flights;
 /// mac: the overlap line's counts (E1 of `notes/overlap-stages-design.md`).
 pub(crate) mod lines;
 
+/// Lightweight async per-flight GPU fence-completion profiler (`VICTORY_GPU_PROFILE=1`).
+/// Zero overhead when disabled (one cached `OnceLock` check).
+fn gpu_profile_submit(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, seq: u64, title: &[std::sync::Arc<HostList>]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_GPU_PROFILE");
+        if on {
+            tracing::info!("VICTORY_GPU_PROFILE=1: async per-flight GPU fence completion profiler enabled");
+        }
+        on
+    }) {
+        return;
+    }
+    struct Entry {
+        seq: u64,
+        submitted: Instant,
+        label: String,
+    }
+    static TX: OnceLock<std::sync::mpsc::Sender<Entry>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Entry>();
+        let fence = fence.clone();
+        let _ = std::thread::Builder::new().name("gpu-profile".into()).spawn(move || {
+            // SAFETY: unnamed manual/auto-reset Win32 event owned by this thread.
+            let event = unsafe {
+                windows::Win32::System::Threading::CreateEventW(None, false, false, None)
+                    .unwrap_or_default()
+            };
+            let mut prev_done = Instant::now();
+            let mut last_report = Instant::now();
+            let mut last_frame = crate::queue::presented();
+            let mut by_label: std::collections::HashMap<String, (u64, u64)> =
+                std::collections::HashMap::new();
+            let mut total_us = 0u64;
+            while let Ok(entry) = rx.recv() {
+                // SAFETY: fence and event are valid for this thread's lifetime.
+                unsafe {
+                    if fence.GetCompletedValue() < entry.seq
+                        && fence.SetEventOnCompletion(entry.seq, event).is_ok()
+                    {
+                        windows::Win32::System::Threading::WaitForSingleObject(event, 5000);
+                    }
+                }
+                let done = Instant::now();
+                let start = if prev_done > entry.submitted { prev_done } else { entry.submitted };
+                let dt_us = done.saturating_duration_since(start).as_micros() as u64;
+                prev_done = done;
+                total_us += dt_us;
+                let slot = by_label.entry(entry.label).or_insert((0, 0));
+                slot.0 += dt_us;
+                slot.1 += 1;
+                if last_report.elapsed().as_secs() >= 10 {
+                    let now_frame = crate::queue::presented();
+                    let frames = now_frame.saturating_sub(last_frame).max(1) as f64;
+                    let mut top: Vec<(String, u64, u64)> =
+                        by_label.drain().map(|(k, (u, c))| (k, u, c)).collect();
+                    top.sort_by(|a, b| b.1.cmp(&a.1));
+                    let total_ms_f = (total_us as f64 / 1000.0) / frames;
+                    let summary: Vec<String> = top
+                        .into_iter()
+                        .take(12)
+                        .map(|(k, u, c)| {
+                            format!(
+                                "{:.1}ms({:.1}x) {}",
+                                (u as f64 / 1000.0) / frames,
+                                c as f64 / frames,
+                                k
+                            )
+                        })
+                        .collect();
+                    tracing::info!(
+                        frames = frames as u64,
+                        gpu_ms = format_args!("{total_ms_f:.1}"),
+                        "gpu_profile top flights: {}",
+                        summary.join(" | ")
+                    );
+                    total_us = 0;
+                    last_frame = now_frame;
+                    last_report = Instant::now();
+                }
+            }
+        });
+        tx
+    });
+    let mut names: Vec<String> = Vec::new();
+    for l in title {
+        let pipes = l.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        for p in pipes.iter() {
+            if !names.contains(p) {
+                names.push(p.clone());
+                if names.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if names.len() >= 3 {
+            break;
+        }
+    }
+    let label = if names.is_empty() {
+        format!("no-pipe(lists={})", title.len())
+    } else {
+        format!("[lists={}] {}", title.len(), names.join(","))
+    };
+    let _ = tx.send(Entry { seq, submitted: Instant::now(), label });
+}
+
 /// Whether the title's submissions may return before the host GPU has run
 /// them (`VICTORY_ASYNC_SUBMIT=1`).
 pub(crate) fn on() -> bool {
@@ -831,6 +938,7 @@ impl Host {
                     // SAFETY: the fence and event are ours.
                     let _ = unsafe { self.fence.SetEventOnCompletion(*submitted, event) };
                 }
+                gpu_profile_submit(&self.fence, *submitted, title);
             }
             Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
         }
