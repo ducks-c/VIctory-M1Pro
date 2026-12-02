@@ -130,7 +130,7 @@ pub(crate) const DEFAULT: u8 = ACTIVATE | SHADOW;
 
 /// The programs' names, as their shader containers hold them (followed by
 /// a part of their own and `_Wrapped`).
-const NAMES: [(u8, &[u8]); 15] = [
+const NAMES: [(u8, &[u8]); 25] = [
     (RESOLVE, b"CS_RaytracingResolve"),
     (ACTIVATE, b"CS_ScreenProbes_ActivateRays"),
     (SHADOW, b"CS_RaytraceShadows_Mixed"),
@@ -141,6 +141,16 @@ const NAMES: [(u8, &[u8]); 15] = [
     (RAY_PREP, b"CS_RayPrePass"),
     (RAY_PREP, b"CS_GenerateRayBinOffsets"),
     (RAY_PREP, b"CS_ScreenProbes_Trace"),
+    (RAY_PREP, b"CS_ScreenProbes_Place"),
+    (RAY_PREP, b"CS_ScreenProbes_Filter"),
+    (RAY_PREP, b"CS_ScreenProbes_Integrate"),
+    (RAY_PREP, b"CS_ScreenProbes_Interpolate"),
+    (RAY_PREP, b"CS_ScreenProbes_Project"),
+    (RAY_PREP, b"CS_ScreenProbes_Radiance"),
+    (RAY_PREP, b"CS_ScreenProbes_Compact"),
+    (RAY_PREP, b"CS_ScreenProbes_Composite"),
+    (RAY_PREP, b"CS_ScreenProbes_Clear"),
+    (RAY_PREP, b"CS_IrradianceCache"),
     (RAY_PREP, b"CS_TraceReflectionRays"),
     (RAY_PREP, b"CS_TraceDiffuseRays"),
     (RAY_PREP, b"CS_TraceSpecularRays"),

@@ -192,7 +192,7 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
     spec.trim()
         .parse::<f32>()
         .ok()
-        .filter(|s| (0.5..=2.0).contains(s))
+        .filter(|s| (0.35..=2.0).contains(s))
 }
 
 /// `<w>x<h>` for `output`: the scale whose [`render_size`] is exactly that
@@ -206,7 +206,7 @@ pub fn parse_render_size(spec: &str, output: (u32, u32)) -> Option<f32> {
     [first, first.next_up()]
         .into_iter()
         .find(|&s| render_size(output, s) == size)
-        .filter(|&s| (0.5..=2.0).contains(&s) && fits(output, s))
+        .filter(|&s| (0.35..=2.0).contains(&s) && fits(output, s))
 }
 
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
