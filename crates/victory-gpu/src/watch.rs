@@ -39,8 +39,8 @@
 //! [`fault_tracking`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 /// Whether title writes may fault into a tracker: the guards here and the
 /// write watch of the runtime's pools (`victory_hle`'s `XMemVirtualAlloc`,
@@ -162,6 +162,12 @@ fn set_dirty(bit: Option<u32>, dirty: bool) {
 /// [`Tracked::clean`]).
 pub(crate) fn clean_bit(bit: Option<u32>) -> bool {
     bit.is_some_and(|bit| DIRTY[bit as usize / 64].load(Ordering::Acquire) & 1 << (bit % 64) == 0)
+}
+
+/// Reads one 64-bit word of [`DIRTY`] so bindless heap refreshes can test up
+/// to 64 hull dirty bits in one atomic load.
+pub(crate) fn dirty_word(word: usize) -> u64 {
+    DIRTY[word].load(Ordering::Acquire)
 }
 
 impl Drop for Changed {
@@ -306,6 +312,81 @@ static GUARDS: std::sync::RwLock<Guards> = std::sync::RwLock::new(Guards {
     written: BTreeSet::new(),
     #[cfg(feature = "diagnostics")]
     written_before: BTreeSet::new(),
+});
+
+/// Number of virtual pages currently recorded in [`ALIAS_MIRROR`] so unaliased
+/// reads can skip locking entirely (ported from PR #1058).
+static ALIAS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Chunk size for coarse alias prefiltering (`1 << 8 = 256` pages = 16 MiB).
+const ALIAS_CHUNK_SHIFT: u32 = 8;
+
+/// Read-mostly incremental mirror of [`Guards::alias_of`] with an O(log M)
+/// per-chunk reference count map (`chunks`). Lock ordering is strictly
+/// `GUARDS -> ALIAS_MIRROR`; readers acquire only `ALIAS_MIRROR.read()` and
+/// never touch [`GUARDS`].
+struct AliasMirror {
+    map: BTreeMap<usize, Vec<usize>>,
+    chunks: BTreeMap<usize, u32>,
+}
+
+impl AliasMirror {
+    fn insert_link(&mut self, x: usize, y: usize) {
+        let links = self.map.entry(x).or_default();
+        if links.is_empty() {
+            *self.chunks.entry(x >> ALIAS_CHUNK_SHIFT).or_insert(0) += 1;
+        }
+        if !links.contains(&y) {
+            links.push(y);
+        }
+    }
+
+    fn dec_chunk(&mut self, page: usize) {
+        let chunk = page >> ALIAS_CHUNK_SHIFT;
+        if let Some(count) = self.chunks.get_mut(&chunk) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.chunks.remove(&chunk);
+            }
+        }
+    }
+
+    fn remove_page(&mut self, page: usize) {
+        let Some(others) = self.map.remove(&page) else {
+            return;
+        };
+        self.dec_chunk(page);
+        for other in others {
+            let empty = if let Some(links) = self.map.get_mut(&other) {
+                links.retain(|&p| p != page);
+                links.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.map.remove(&other);
+                self.dec_chunk(other);
+            }
+        }
+    }
+
+    fn overlaps_chunks(&self, first: usize, last: usize) -> bool {
+        if first >= last {
+            return false;
+        }
+        let c0 = first >> ALIAS_CHUNK_SHIFT;
+        let c1 = (last - 1) >> ALIAS_CHUNK_SHIFT;
+        if c0 == c1 {
+            self.chunks.contains_key(&c0)
+        } else {
+            self.chunks.range(c0..=c1).next().is_some()
+        }
+    }
+}
+
+static ALIAS_MIRROR: RwLock<AliasMirror> = RwLock::new(AliasMirror {
+    map: BTreeMap::new(),
+    chunks: BTreeMap::new(),
 });
 
 /// mac: since the last frame line, microseconds threads waited for the
@@ -1977,16 +2058,21 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // mac: under the guard lock, as [`LINKS_MADE`] (`VICTORY_FLIGHTS_FOOTPRINT`).
     if !stale.is_empty() {
         LINKS_GONE.fetch_add(1, std::sync::atomic::Ordering::Release);
-    }
-    for page in stale {
-        for other in g.alias_of.remove(&page).unwrap_or_default() {
-            if let Some(links) = g.alias_of.get_mut(&other) {
-                links.retain(|&p| p != page);
-                if links.is_empty() {
-                    g.alias_of.remove(&other);
+        for &page in &stale {
+            for other in g.alias_of.remove(&page).unwrap_or_default() {
+                if let Some(links) = g.alias_of.get_mut(&other) {
+                    links.retain(|&p| p != page);
+                    if links.is_empty() {
+                        g.alias_of.remove(&other);
+                    }
                 }
             }
         }
+        let mut mirror = ALIAS_MIRROR.write().unwrap_or_else(|e| e.into_inner());
+        for page in stale {
+            mirror.remove_page(page);
+        }
+        ALIAS_COUNT.store(mirror.map.len(), Ordering::Release);
     }
 }
 
@@ -2008,8 +2094,10 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     // From notmytempo (`VICTORY_NMT_COPIES=locks`): nothing held there is
     // found with the lock shared; held is marked with it held for writing.
+    let has_aliases = ALIAS_COUNT.load(Ordering::Acquire) != 0;
     let held = |g: &Guards| {
-        g.holders.range(first..last).next().is_some() || g.alias_of.range(first..last).next().is_some()
+        g.holders.range(first..last).next().is_some()
+            || (has_aliases && g.alias_of.range(first..last).next().is_some())
     };
     if crate::nmt_copies::locks() && !held(&*guards_read()) {
         return 0;
@@ -2018,7 +2106,11 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
     if !held(&*g) {
         return 0;
     }
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
+    let others: Vec<usize> = if has_aliases {
+        g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect()
+    } else {
+        Vec::new()
+    };
     let marked = g.holders.range(first..last).count() + others.iter().filter(|p| g.holders.contains_key(p)).count();
     let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Gpu);
     mark_changed(&mut g, first, last, false);
@@ -2040,7 +2132,11 @@ pub(crate) fn retake(at: usize, len: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     // Marks only the trackers' own sets, under their own locks.
     let g = guards_read();
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
+    let others: Vec<usize> = if ALIAS_COUNT.load(Ordering::Acquire) != 0 {
+        g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect()
+    } else {
+        Vec::new()
+    };
     mark_copies(&g, first, last);
     for page in others {
         mark_copies(&g, page, page + 1);
@@ -2072,16 +2168,21 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
             close(&mut g, p);
         }
     }
-    for &other in others {
-        for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
-            let links = g.alias_of.entry(x).or_default();
-            if !links.contains(&y) {
-                links.push(y);
-                // mac: under the guard lock, so that a reader of the links
-                // that saw this count saw the links before it.
-                LINKS_MADE.fetch_add(1, std::sync::atomic::Ordering::Release);
+    if !others.is_empty() {
+        let mut mirror = ALIAS_MIRROR.write().unwrap_or_else(|e| e.into_inner());
+        for &other in others {
+            for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
+                let links = g.alias_of.entry(x).or_default();
+                if !links.contains(&y) {
+                    links.push(y);
+                    // mac: under the guard lock, so that a reader of the links
+                    // that saw this count saw the links before it.
+                    LINKS_MADE.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                mirror.insert_link(x, y);
             }
         }
+        ALIAS_COUNT.store(mirror.map.len(), Ordering::Release);
     }
     // If the new mapping cannot be guarded (a write the guards do not see is
     // under way through it), the page is changed; its bytes now may hold that
@@ -2100,8 +2201,12 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
 /// keeps what a copy into title memory cannot have changed; it takes the
 /// guard lock for one lookup and allocates nothing under it.
 pub(crate) fn aliased(at: usize, len: usize) -> bool {
+    if len == 0 || ALIAS_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    guards_read().alias_of.range(first..last).next().is_some()
+    let mirror = ALIAS_MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    mirror.overlaps_chunks(first, last) && mirror.map.range(first..last).next().is_some()
 }
 
 /// mac: links between addresses made so far ([`title_memory_aliased`]):
@@ -2131,12 +2236,19 @@ pub(crate) fn links_gone() -> u64 {
 /// page of a range. One take of the guard lock (`crate::host::unwaited::
 /// flights`, for the submission left to the GPU).
 pub(crate) fn shown_elsewhere(ranges: impl Iterator<Item = (usize, usize)>, out: &mut Vec<usize>) {
-    let g = guards_read();
-    if g.alias_of.is_empty() {
+    if ALIAS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mirror = ALIAS_MIRROR.read().unwrap_or_else(|e| e.into_inner());
+    if mirror.map.is_empty() {
         return;
     }
     for (from, to) in ranges {
-        for (_, others) in g.alias_of.range(from / PAGE..to.div_ceil(PAGE)) {
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        if !mirror.overlaps_chunks(first, last) {
+            continue;
+        }
+        for (_, others) in mirror.map.range(first..last) {
             out.extend(others.iter().map(|&o| o * PAGE));
         }
     }
@@ -3342,5 +3454,30 @@ pub(crate) mod tests {
         let top = usize::MAX - 16;
         drop(writing(top, PAGE));
         title_memory_remapped(top, usize::MAX);
+    }
+
+    #[test]
+    fn alias_mirror_chunks_track_insert_gap_and_remap() {
+        let mut m = AliasMirror {
+            map: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+        };
+        let c0_p0 = 1usize << ALIAS_CHUNK_SHIFT;
+        let c0_p2 = c0_p0 + 2;
+        let c2_p0 = 3usize << ALIAS_CHUNK_SHIFT;
+        m.insert_link(c0_p0, c2_p0);
+        m.insert_link(c2_p0, c0_p0);
+        m.insert_link(c0_p2, c2_p0 + 2);
+        m.insert_link(c2_p0 + 2, c0_p2);
+        assert_eq!(m.chunks.get(&(c0_p0 >> ALIAS_CHUNK_SHIFT)), Some(&2));
+        assert_eq!(m.chunks.get(&(c2_p0 >> ALIAS_CHUNK_SHIFT)), Some(&2));
+        assert!(m.overlaps_chunks(c0_p0, c0_p0 + 1));
+        assert!(m.overlaps_chunks(c0_p0 + 1, c0_p2 + 1));
+        assert!(!m.overlaps_chunks(2usize << ALIAS_CHUNK_SHIFT, (2usize << ALIAS_CHUNK_SHIFT) + 4));
+
+        m.remove_page(c0_p0);
+        assert_eq!(m.chunks.get(&(c0_p0 >> ALIAS_CHUNK_SHIFT)), Some(&1));
+        assert_eq!(m.chunks.get(&(c2_p0 >> ALIAS_CHUNK_SHIFT)), Some(&1));
+        assert!(!m.map.contains_key(&c2_p0));
     }
 }

@@ -5179,6 +5179,9 @@ struct Batch {
     /// Last `(shadow_key, address, end)` accepted by [`Batch::add_now`], to
     /// skip consecutive identical refresh asks without hashing or range scans.
     last_added: (usize, usize, usize),
+    /// Last `(shadow_key, address, end)` stashed during an active flight, to
+    /// skip consecutive duplicate `Arc<Shadow>` clones and stash pushes.
+    last_stashed: (usize, usize, usize),
 }
 
 /// mac (E2c): [`Batch::stash`]; asks never looked at again are counted
@@ -5396,6 +5399,7 @@ impl Batch {
         if self.stash.0.is_empty() || !unwaited::flights::beside_done() {
             return;
         }
+        self.last_stashed = (0, 0, 0);
         let started = std::time::Instant::now();
         let told = self.stash.0.told(|(shadow, _, _)| shadow.clean());
         // `pending` names every copy in `refreshes` (refreshes held for after
@@ -5464,6 +5468,10 @@ impl Batch {
             unwaited::flights::kept_clean();
             // mac (E2c): set aside, looked at again after its finish.
             if unwaited::flights::with_uploads2() {
+                if self.last_stashed == (key, address, end) && len > 0 {
+                    return;
+                }
+                self.last_stashed = (key, address, end);
                 unwaited::flights::stashed();
                 self.stash.0.keep((shadow.clone(), address, len));
                 return;
@@ -5530,6 +5538,7 @@ impl Batch {
     /// done first, and copies are checked again after it.
     fn title_written(&mut self) {
         self.last_added = (0, 0, 0);
+        self.last_stashed = (0, 0, 0);
         self.flush();
         self.current.clear();
         self.extents.clear();
@@ -5544,6 +5553,7 @@ impl Batch {
     // bytes any copy holds.
     fn title_copied(&mut self, at: usize, len: usize) {
         self.last_added = (0, 0, 0);
+        self.last_stashed = (0, 0, 0);
         // mac (E2c): what was set aside goes first, as it was asked first.
         self.replay();
         if crate::watch::aliased(at, len) {
@@ -5607,6 +5617,7 @@ impl Batch {
     /// Does the refreshes; returns the bytes copied.
     fn flush(&mut self) -> usize {
         self.last_added = (0, 0, 0);
+        self.last_stashed = (0, 0, 0);
         // mac (E2c): with the asks set aside that were told.
         self.replay();
         self.pending.clear();

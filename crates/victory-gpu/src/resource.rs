@@ -2145,12 +2145,13 @@ pub(crate) fn evict_unused() {
     let pressure = over.max(ram_left);
     let now = now_ms();
     let last_whole = WHOLE_PASS_IN.load(Relaxed);
-    // Under kernel Warn-only pressure (not Critical, not over VRAM budget, and
-    // not below VICTORY_RAM_LOW), pace full texture walks to at most every 8
-    // frames so 16 GB unified memory avoids a 10-15 ms full walk every frame
-    // while still trimming empty heaps, releasing idle shadows, and stamping
-    // reads every frame.
-    let urgent = over > 0 || (ram_left > 0 && ram_urgent);
+    // Under soft VRAM budget overage (`over > 0`) or kernel Warn-only RAM
+    // pressure (not Critical and not below `VICTORY_RAM_LOW`), pace full
+    // texture walks to at most every 8 frames so 16 GB unified memory avoids a
+    // 10-15 ms full `descriptor::evict()` walk every frame while still
+    // trimming empty heaps, releasing idle shadows, and stamping reads every
+    // frame. Real RAM emergencies (`ram_left > 0 && ram_urgent`) stay immediate.
+    let urgent = ram_left > 0 && ram_urgent;
     let cadence = if pressure > 0 && !urgent { evict_every().min(8) } else { evict_every() };
     let whole_due = paced
         || urgent

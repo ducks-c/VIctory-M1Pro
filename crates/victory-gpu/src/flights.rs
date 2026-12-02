@@ -34,6 +34,12 @@ impl Spans {
         if from >= to {
             return false;
         }
+        let (Some(first), Some(last)) = (self.0.first(), self.0.last()) else {
+            return false;
+        };
+        if to <= first.0 || from >= last.1 {
+            return false;
+        }
         let at = self.0.partition_point(|r| r.1 <= from);
         self.0.get(at).is_some_and(|r| r.0 < to)
     }
@@ -270,10 +276,16 @@ impl<T> Stash<T> {
     }
 
     /// Once the one left is finished: the asks whose copy is no longer
-    /// `clean`, in the order they were made; the rest are dropped. Empty
-    /// after.
+    /// `clean`, in the order they were made; the rest are dropped. Retains
+    /// `self.0`'s capacity across submissions to avoid repeated reallocations.
     pub(crate) fn told(&mut self, clean: impl Fn(&T) -> bool) -> Vec<T> {
-        std::mem::take(&mut self.0).into_iter().filter(|ask| !clean(ask)).collect()
+        let mut out = Vec::new();
+        for ask in self.0.drain(..) {
+            if !clean(&ask) {
+                out.push(ask);
+            }
+        }
+        out
     }
 }
 

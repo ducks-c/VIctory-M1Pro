@@ -155,6 +155,55 @@ pub(crate) struct Census {
 /// the change tracker (`crate::watch::clean_bit`).
 type Hull = (Arc<Shadow>, u64, u64, bool, Option<u32>);
 
+/// One 64-bit word of `watch::DIRTY` that at least one live hull tracks
+/// (ported with PR #1005 binary-search `insert`/`remove`/`rename`), letting
+/// `bindless::refresh` skip clean hulls in 64-hull chunks when no prior flight
+/// landing overlaps.
+struct ActiveWord {
+    word: usize,
+    mask: u64,
+    /// `(bit_offset_in_word, hull_list_index)` sorted by `bit_offset_in_word`.
+    entries: Vec<(u8, u32)>,
+}
+
+impl ActiveWord {
+    fn entries_at(&self, off: u8) -> &[(u8, u32)] {
+        let start = self.entries.partition_point(|&(o, _)| o < off);
+        let end = start + self.entries[start..].partition_point(|&(o, _)| o == off);
+        &self.entries[start..end]
+    }
+
+    fn insert(&mut self, off: u8, hull_idx: u32) {
+        let pos = self.entries.partition_point(|&(o, _)| o < off);
+        self.entries.insert(pos, (off, hull_idx));
+        self.mask |= 1u64 << off;
+    }
+
+    fn remove(&mut self, off: u8, hull_idx: u32) {
+        let start = self.entries.partition_point(|&(o, _)| o < off);
+        let end = start + self.entries[start..].partition_point(|&(o, _)| o == off);
+        if let Some(rel) = self.entries[start..end].iter().position(|&(_, idx)| idx == hull_idx) {
+            self.entries.remove(start + rel);
+            if end - start == 1 {
+                self.mask &= !(1u64 << off);
+            }
+        }
+    }
+
+    fn rename(&mut self, off: u8, old_idx: u32, new_idx: u32) {
+        let start = self.entries.partition_point(|&(o, _)| o < off);
+        for entry in &mut self.entries[start..] {
+            if entry.0 != off {
+                break;
+            }
+            if entry.1 == old_idx {
+                entry.1 = new_idx;
+                break;
+            }
+        }
+    }
+}
+
 struct Inner {
     /// What each slot views, by slot index in pages (PR #1021, [`crate::slot_table`]).
     slots: crate::slot_table::SlotTable<Seen>,
@@ -162,11 +211,13 @@ struct Inner {
     /// `ends` directly without hashing into a 145k-entry range table).
     ranges: Counts<Range, (u32, Arc<Shadow>)>,
     textures: BTreeMap<usize, u32>,
-    /// `ranges` merged per copy and kind ([`Viewed::ranges`]), kept current
-    /// as ranges come and go (each list running heap shaders asks for all
-    /// of them; rebuilt whole after every change, they cost 13-27 ms a frame,
-    /// run perf4).
-    hulls: HashMap<(usize, bool), Hull>,
+    /// `ranges` merged per copy and kind ([`Viewed::ranges`]), kept in a dense
+    /// contiguous `Vec` (`hull_list`) indexed by `hull_idx` + `active_words`
+    /// so `bindless::refresh` avoids sparse `HashMap` scans.
+    hull_list: Vec<((usize, bool), Hull)>,
+    hull_idx: HashMap<(usize, bool), usize>,
+    active_words: Vec<ActiveWord>,
+    untracked_hulls: Vec<u32>,
     /// Per copy and kind (unordered access): the copy, and how many ranges
     /// start and end at each offset, so that the hulls are made from the
     /// copies, not from every range (the title rewrites slots between most
@@ -196,11 +247,115 @@ impl Inner {
             slots: crate::slot_table::SlotTable::new(quick),
             ranges: Counts::new(quick),
             textures: BTreeMap::new(),
-            hulls: HashMap::new(),
+            hull_list: Vec::new(),
+            hull_idx: HashMap::new(),
+            active_words: Vec::new(),
+            untracked_hulls: Vec::new(),
             ends: HashMap::new(),
             unordered: fast.then(Unordered::new),
             tickets: Tickets::default(),
             uav: None,
+        }
+    }
+
+    fn insert_hull_index(&mut self, hull_idx: u32, bit: Option<u32>) {
+        match bit {
+            Some(bit) => {
+                let word = bit as usize / 64;
+                let off = (bit % 64) as u8;
+                match self.active_words.binary_search_by_key(&word, |w| w.word) {
+                    Ok(i) => self.active_words[i].insert(off, hull_idx),
+                    Err(i) => {
+                        self.active_words.insert(
+                            i,
+                            ActiveWord {
+                                word,
+                                mask: 1u64 << off,
+                                entries: vec![(off, hull_idx)],
+                            },
+                        );
+                    }
+                }
+            }
+            None => self.untracked_hulls.push(hull_idx),
+        }
+    }
+
+    fn remove_hull_index(&mut self, hull_idx: u32, bit: Option<u32>) {
+        match bit {
+            Some(bit) => {
+                let word = bit as usize / 64;
+                let off = (bit % 64) as u8;
+                if let Ok(i) = self.active_words.binary_search_by_key(&word, |w| w.word) {
+                    let aw = &mut self.active_words[i];
+                    aw.remove(off, hull_idx);
+                    if aw.entries.is_empty() {
+                        self.active_words.remove(i);
+                    }
+                }
+            }
+            None => {
+                if let Some(pos) = self.untracked_hulls.iter().position(|&idx| idx == hull_idx) {
+                    self.untracked_hulls.swap_remove(pos);
+                }
+            }
+        }
+    }
+
+    fn move_hull_index(&mut self, bit: Option<u32>, old_idx: u32, new_idx: u32) {
+        match bit {
+            Some(bit) => {
+                let word = bit as usize / 64;
+                let off = (bit % 64) as u8;
+                if let Ok(i) = self.active_words.binary_search_by_key(&word, |w| w.word) {
+                    self.active_words[i].rename(off, old_idx, new_idx);
+                }
+            }
+            None => {
+                if let Some(slot) = self.untracked_hulls.iter_mut().find(|idx| **idx == old_idx) {
+                    *slot = new_idx;
+                }
+            }
+        }
+    }
+
+    fn upsert_hull(&mut self, hk: (usize, bool), hull: Hull) {
+        if let Some(&idx) = self.hull_idx.get(&hk) {
+            let old_bit = self.hull_list[idx].1.4;
+            let new_bit = hull.4;
+            self.hull_list[idx].1 = hull;
+            if old_bit != new_bit {
+                self.remove_hull_index(idx as u32, old_bit);
+                self.insert_hull_index(idx as u32, new_bit);
+            }
+        } else {
+            let idx = self.hull_list.len();
+            let bit = hull.4;
+            let uav_shadow = hk.1.then(|| hull.0.clone());
+            self.hull_list.push((hk, hull));
+            self.hull_idx.insert(hk, idx);
+            self.insert_hull_index(idx as u32, bit);
+            if let Some(shadow) = uav_shadow {
+                self.uav_copy(hk.0, &shadow, true);
+            }
+        }
+    }
+
+    fn remove_hull(&mut self, hk: &(usize, bool)) {
+        let Some(idx) = self.hull_idx.remove(hk) else {
+            return;
+        };
+        let (_, removed) = self.hull_list.swap_remove(idx);
+        self.remove_hull_index(idx as u32, removed.4);
+        if idx < self.hull_list.len() {
+            let old_idx = self.hull_list.len() as u32;
+            let moved_hk = self.hull_list[idx].0;
+            let moved_bit = self.hull_list[idx].1.4;
+            self.hull_idx.insert(moved_hk, idx);
+            self.move_hull_index(moved_bit, old_idx, idx as u32);
+        }
+        if hk.1 {
+            self.uav_copy(hk.0, &removed.0, false);
         }
     }
 
@@ -289,15 +444,11 @@ impl Inner {
                         };
                         match hull {
                             Some(hull) => {
-                                if self.hulls.insert((copy, true), hull).is_none() {
-                                    self.uav_copy(copy, shadow, true);
-                                }
+                                self.upsert_hull((copy, true), hull);
                             }
                             None => {
                                 self.ends.remove(&(copy, true));
-                                if self.hulls.remove(&(copy, true)).is_some() {
-                                    self.uav_copy(copy, shadow, false);
-                                }
+                                self.remove_hull(&(copy, true));
                             }
                         }
                     }
@@ -318,11 +469,11 @@ impl Inner {
                     };
                     match hull {
                         Some(hull) => {
-                            self.hulls.insert((copy, false), hull);
+                            self.upsert_hull((copy, false), hull);
                         }
                         None => {
                             self.ends.remove(&(copy, false));
-                            self.hulls.remove(&(copy, false));
+                            self.remove_hull(&(copy, false));
                         }
                     }
                 }
@@ -441,11 +592,11 @@ impl Inner {
             });
             match hull {
                 Some(hull) => {
-                    self.hulls.insert(hk, hull);
+                    self.upsert_hull(hk, hull);
                 }
                 None => {
                     self.ends.remove(&hk);
-                    self.hulls.remove(&hk);
+                    self.remove_hull(&hk);
                 }
             }
         }
@@ -801,9 +952,9 @@ impl Viewed {
         let mut ends: Vec<_> = inner.ends.iter().map(|(&k, (_, s, e))| (k, pairs(s), pairs(e))).collect();
         ends.sort_unstable();
         let mut hulls: Vec<_> = inner
-            .hulls
+            .hull_list
             .iter()
-            .map(|(&k, (s, from, len, uav, bit))| (k, Arc::as_ptr(s) as usize, *from, *len, *uav, *bit))
+            .map(|&(k, (ref s, from, len, uav, bit))| (k, Arc::as_ptr(s) as usize, from, len, uav, bit))
             .collect();
         hulls.sort_unstable();
         drop(inner);
@@ -819,7 +970,13 @@ impl Viewed {
     /// (shader resource, unordered access): copy, start, bytes.
     #[cfg(any(test, feature = "diagnostics"))]
     fn ranges(&self) -> Vec<Hull> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).hulls.values().cloned().collect()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hull_list
+            .iter()
+            .map(|(_, h)| h.clone())
+            .collect()
     }
 
     /// Snapshot of distinct title texture resources currently viewed by this
@@ -1545,15 +1702,46 @@ impl Drop for Uploads {
 pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
     let beside = crate::host::unwaited::flights::landing();
     let beside = beside.as_deref().map(crate::host::unwaited::flights::Shared::landing);
+    let active_beside = beside.filter(|l| l.every || !l.spans.is_empty() || !l.others.is_empty());
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (shadow, address, len, uav, bit) in inner.hulls.values() {
-        if crate::flights::asked(crate::watch::clean_bit(*bit), beside, *address as usize, *len as usize) {
-            let (address, len) = if *uav && shadow.marked() {
-                shadow.page_range(*address, *len)
-            } else {
-                (*address, *len)
-            };
-            add(shadow, address as usize, len as usize);
+    let mut emit = |(shadow, address, len, uav, _): &Hull| {
+        let (address, len) = if *uav && shadow.marked() {
+            shadow.page_range(*address, *len)
+        } else {
+            (*address, *len)
+        };
+        add(shadow, address as usize, len as usize);
+    };
+    match active_beside {
+        None => {
+            // Fast path: test 64 hull dirty bits per atomic word load instead
+            // of visiting all ~9,000 hulls.
+            let hulls = &inner.hull_list;
+            for aw in &inner.active_words {
+                let mut dirty = crate::watch::dirty_word(aw.word) & aw.mask;
+                while dirty != 0 {
+                    let off = dirty.trailing_zeros() as u8;
+                    dirty &= dirty - 1;
+                    for &(_, idx) in aw.entries_at(off) {
+                        emit(&hulls[idx as usize].1);
+                    }
+                }
+            }
+            for &idx in &inner.untracked_hulls {
+                emit(&hulls[idx as usize].1);
+            }
+        }
+        Some(l) if l.every => {
+            for (_, hull) in &inner.hull_list {
+                emit(hull);
+            }
+        }
+        Some(l) => {
+            for (_, hull) in &inner.hull_list {
+                if !crate::watch::clean_bit(hull.4) || l.tells(hull.1 as usize, hull.2 as usize) {
+                    emit(hull);
+                }
+            }
         }
     }
 }
@@ -1564,12 +1752,12 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, 
 /// hulls it looked at (the flights line's clocks).
 pub(crate) fn written(viewed: &Viewed, mut each: impl FnMut(&Arc<Shadow>)) -> usize {
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (shadow, _, _, uav, _) in inner.hulls.values() {
+    for (_, (shadow, _, _, uav, _)) in &inner.hull_list {
         if *uav {
             each(shadow);
         }
     }
-    inner.hulls.len()
+    inner.hull_list.len()
 }
 
 /// mac (`VICTORY_FLIGHTS_FOOTPRINT=fast|verify`): what [`written`] names,
@@ -1607,15 +1795,15 @@ pub(crate) fn copies_gen(viewed: &Viewed) -> Option<u64> {
 pub(crate) fn walked_copies(viewed: &Viewed) -> (UavCopies, usize) {
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
     let list: Vec<(usize, u64, u64)> = inner
-        .hulls
+        .hull_list
         .iter()
         .filter(|((_, uav), _)| *uav)
-        .map(|(&(at, _), hull)| {
+        .map(|&((at, _), ref hull)| {
             let (start, len) = hull.0.range();
             (at, start, start + len)
         })
         .collect();
-    let hulls = inner.hulls.len();
+    let hulls = inner.hull_list.len();
     drop(inner);
     (UavCopies::of(0, &list), hulls)
 }
@@ -2734,5 +2922,33 @@ void main(uint3 id : SV_DispatchThreadID) {
         crate::object::release_ref(dst);
         crate::object::release_ref(tex_c);
         crate::watch::tests::free(pool);
+    }
+
+    #[test]
+    fn active_word_remove_updates_mask_and_entries_via_partition() {
+        let mut inner = Inner::new(false);
+        let bit_a = Some(64 + 5);
+        let bit_b = Some(64 + 12);
+        inner.insert_hull_index(10, bit_a);
+        inner.insert_hull_index(20, bit_a);
+        inner.insert_hull_index(30, bit_b);
+        assert_eq!(inner.active_words.len(), 1);
+        assert_eq!(inner.active_words[0].mask, (1u64 << 5) | (1u64 << 12));
+        assert_eq!(inner.active_words[0].entries_at(5), &[(5, 20), (5, 10)]);
+
+        inner.remove_hull_index(999, bit_a);
+        assert_eq!(inner.active_words[0].mask, (1u64 << 5) | (1u64 << 12));
+
+        inner.move_hull_index(bit_a, 20, 21);
+        inner.remove_hull_index(10, bit_a);
+        assert_eq!(inner.active_words[0].mask, (1u64 << 5) | (1u64 << 12));
+        assert_eq!(inner.active_words[0].entries_at(5), &[(5, 21)]);
+
+        inner.remove_hull_index(21, bit_a);
+        assert_eq!(inner.active_words[0].mask, 1u64 << 12);
+        assert!(inner.active_words[0].entries_at(5).is_empty());
+
+        inner.remove_hull_index(30, bit_b);
+        assert!(inner.active_words.is_empty());
     }
 }
