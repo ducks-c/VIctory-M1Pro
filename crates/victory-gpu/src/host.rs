@@ -2202,12 +2202,11 @@ impl Host {
         crate::copystat::add(crate::copystat::C::ExecuteLists, runs.len() as u64);
         // Host textures the title has not used for a while (or past the
         // card's budget) are given up first: the last submission has run.
+        // Note: under `relay`, `evict_unused()` settles flights only when a
+        // full eviction pass is actually due (skipping the GPU drain on
+        // stamping-only frames).
         if beside.is_some() && crate::resource::evict_due() {
             self.finish_beside(&mut submitted, &mut beside, unwaited::flights::Why::Evict);
-        }
-        // mac (`relay`): the eviction pass gives up what flights may use.
-        if relay::on() && crate::resource::evict_due() {
-            relay::settle(lander::Why::Evict);
         }
         crate::resource::evict_unused();
         // mac (prep115, `VICTORY_READ_MARKS=host`): the read marks the host

@@ -2158,6 +2158,11 @@ pub(crate) fn evict_unused() {
         || last_whole == u64::MAX
         || frame.saturating_sub(last_whole) >= cadence;
     if whole_due {
+        // Under relay, drain in-flight GPU work only before an actual texture
+        // eviction pass (avoiding a 5 ms synchronous GPU stall on stamping-only frames).
+        if crate::host::relay::on() {
+            crate::host::relay::settle(crate::host::lander::Why::Evict);
+        }
         WHOLE_PASS_IN.store(frame, Relaxed);
         if t.is_some() {
             crate::nmt_tex::add(C::EvictFull, 1);

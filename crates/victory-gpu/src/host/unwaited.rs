@@ -152,8 +152,16 @@ fn gpu_profile_submit(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
     for l in title {
         let pipes = l.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         for p in pipes.iter() {
-            if !names.contains(p) {
-                names.push(p.clone());
+            let pretty = if let Some(rest) = p.strip_prefix("[compute ").and_then(|s| s.strip_suffix(']')) {
+                match crate::ray_skip::entry_name(rest) {
+                    Some(en) => format!("[cs {rest}:{en}]"),
+                    None => p.clone(),
+                }
+            } else {
+                p.clone()
+            };
+            if !names.contains(&pretty) {
+                names.push(pretty);
                 if names.len() >= 3 {
                     break;
                 }

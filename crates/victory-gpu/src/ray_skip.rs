@@ -114,8 +114,13 @@ pub(crate) const SKIN: u8 = 8;
 /// Dynamic vertex copies into BVH arenas (`CopyForBVH*`; opt-in via
 /// `VICTORY_RAY_SKIP=...,bvh_copy`).
 pub(crate) const BVH_COPY: u8 = 16;
+/// Ray-tracing binning, pre-pass, and trace passes that run against an unbuilt
+/// BVH (`CS_RayBudgeting`, `CS_RayPrePass`, `CS_GenerateRayBinOffsets`,
+/// `CS_ScreenProbes_Trace`, `CS_TraceReflectionRays`, `CS_TraceRays`, etc.;
+/// opt-in via `VICTORY_RAY_SKIP=...,ray_prep`).
+pub(crate) const RAY_PREP: u8 = 32;
 /// The parts, in the order the counts below keep them.
-const PARTS: [u8; 5] = [RESOLVE, ACTIVATE, SHADOW, SKIN, BVH_COPY];
+const PARTS: [u8; 6] = [RESOLVE, ACTIVATE, SHADOW, SKIN, BVH_COPY, RAY_PREP];
 
 /// The parts left out when `VICTORY_RAY_SKIP` is unset or empty: the screen
 /// probes' activation and the shadow rays, the two whose work on a
@@ -125,13 +130,22 @@ pub(crate) const DEFAULT: u8 = ACTIVATE | SHADOW;
 
 /// The programs' names, as their shader containers hold them (followed by
 /// a part of their own and `_Wrapped`).
-const NAMES: [(u8, &[u8]); 6] = [
+const NAMES: [(u8, &[u8]); 15] = [
     (RESOLVE, b"CS_RaytracingResolve"),
     (ACTIVATE, b"CS_ScreenProbes_ActivateRays"),
     (SHADOW, b"CS_RaytraceShadows_Mixed"),
     (SHADOW, b"CS_TraceShadowRays"),
     (SKIN, b"CSComputeSkinning"),
     (BVH_COPY, b"CopyForBVH"),
+    (RAY_PREP, b"CS_RayBudgeting"),
+    (RAY_PREP, b"CS_RayPrePass"),
+    (RAY_PREP, b"CS_GenerateRayBinOffsets"),
+    (RAY_PREP, b"CS_ScreenProbes_Trace"),
+    (RAY_PREP, b"CS_TraceReflectionRays"),
+    (RAY_PREP, b"CS_TraceDiffuseRays"),
+    (RAY_PREP, b"CS_TraceSpecularRays"),
+    (RAY_PREP, b"CS_TraceGI"),
+    (RAY_PREP, b"CS_TraceRays"),
 ];
 
 /// The parts `value` of `VICTORY_RAY_SKIP` turns on, and whether it was
@@ -150,6 +164,7 @@ fn parts(value: Option<&str>) -> (u8, bool) {
             "shadow" => SHADOW,
             "skin" => SKIN,
             "bvh_copy" | "bvh-copy" | "bvhcopy" => BVH_COPY,
+            "ray_prep" | "ray-prep" | "rayprep" => RAY_PREP,
             _ => return (0, false),
         };
     }
@@ -226,7 +241,8 @@ fn what(parts: u8) -> Option<String> {
             ACTIVATE => "CS_ScreenProbes_ActivateRays (the screen probes' choice of rays)",
             SHADOW => "CS_RaytraceShadows_Mixed and CS_TraceShadowRays (the local lights' shadow rays)",
             SKIN => "CSComputeSkinning (BVH mesh skinning)",
-            _ => "CopyForBVH (BVH vertex arena copies)",
+            BVH_COPY => "CopyForBVH (BVH vertex arena copies)",
+            _ => "CS_RayBudgeting/CS_RayPrePass/CS_Trace* (unbuilt-BVH ray prep & trace)",
         })
         .collect();
     if what.is_empty() {
@@ -289,12 +305,51 @@ fn kind_of(container: &[u8]) -> u8 {
 static PROGRAMS: Mutex<Option<HashMap<String, u8>>> = Mutex::new(None);
 
 /// Programs known so far, by part ([`PARTS`]).
-static KNOWN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static KNOWN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Shader hash -> extracted ASCII entry-point name (populated only when
+/// `VICTORY_GPU_PROFILE=1`).
+static ENTRY_NAMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn extract_entry_name(container: &[u8]) -> Option<String> {
+    for prefix in [b"CS_" as &[u8], b"PS_", b"VS_", b"MS_", b"AS_", b"CopyForBVH", b"CSCompute"] {
+        if let Some(pos) = container.windows(prefix.len()).position(|w| w == prefix) {
+            let tail = &container[pos..container.len().min(pos + 64)];
+            let len = tail
+                .iter()
+                .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
+                .unwrap_or(tail.len());
+            if len >= 4 {
+                return std::str::from_utf8(&tail[..len]).ok().map(str::to_owned);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn entry_name(hash: &str) -> Option<String> {
+    ENTRY_NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(hash).cloned())
+}
 
 /// The title passed the shader container `container` of `stage` for the
 /// first time, `hash` as logged: remembered if a part that is on leaves
 /// its program out. Nothing while the switch is off.
 pub(crate) fn note_program(stage: &str, hash: &str, container: &[u8]) {
+    static PROF_NAMES: OnceLock<bool> = OnceLock::new();
+    if *PROF_NAMES.get_or_init(|| crate::switch::on("VICTORY_GPU_PROFILE"))
+        && let Some(ename) = extract_entry_name(container)
+    {
+        ENTRY_NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .entry(hash.to_owned())
+            .or_insert(ename);
+    }
     let on = learnt();
     if on == 0 || stage != "compute" {
         return;
@@ -325,6 +380,7 @@ fn name(part: u8) -> &'static str {
         SHADOW => "CS_RaytraceShadows_Mixed or CS_TraceShadowRays",
         SKIN => "CSComputeSkinning",
         BVH_COPY => "CopyForBVH",
+        RAY_PREP => "CS_RayBudgeting/CS_RayPrePass/CS_Trace*",
         _ => "CS_RaytracingResolve",
     }
 }
@@ -345,7 +401,7 @@ pub(crate) fn kind<'a>(hashes: impl Iterator<Item = &'a str>) -> u8 {
 }
 
 /// Dispatches left out since the last [`log`], by part ([`PARTS`]).
-static LEFT_OUT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static LEFT_OUT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A dispatch of a pipeline of `kind` was left out.
 pub(crate) fn left_out(kind: u8) {
@@ -358,14 +414,14 @@ pub(crate) fn left_out(kind: u8) {
 
 /// The line logged with the frame line, `left` dispatches left out over
 /// `frames` frames and `known` programs seen, by part.
-fn frame_line(left: [u64; 5], frames: f64, known: [u64; 5]) -> String {
-    let [resolve, activate, shadow, skin, bvh_copy] = left.map(|n| n as f64 / frames.max(1.0));
+fn frame_line(left: [u64; 6], frames: f64, known: [u64; 6]) -> String {
+    let [resolve, activate, shadow, skin, bvh_copy, ray_prep] = left.map(|n| n as f64 / frames.max(1.0));
     format!(
         "ray passes left out while the BVH builder is held back (VICTORY_RAY_SKIP): \
          {resolve:.1} CS_RaytracingResolve, {activate:.1} CS_ScreenProbes_ActivateRays, \
-         {shadow:.1} shadow-ray, {skin:.1} CSComputeSkinning and {bvh_copy:.1} CopyForBVH dispatches/frame; \
-         programs known {}, {}, {}, {} and {}",
-        known[0], known[1], known[2], known[3], known[4]
+         {shadow:.1} shadow-ray, {skin:.1} CSComputeSkinning, {bvh_copy:.1} CopyForBVH and {ray_prep:.1} ray-prep dispatches/frame; \
+         programs known {}, {}, {}, {}, {} and {}",
+        known[0], known[1], known[2], known[3], known[4], known[5]
     )
 }
 
