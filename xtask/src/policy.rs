@@ -23,6 +23,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".gitattributes",
     ".editorconfig",
     ".victory-root",
+    ".macbox-root",
     "pre-commit",
     "LICENSE",
     "LICENSE-MIT",
@@ -30,10 +31,16 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/victory-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    (
+        "crates/gdk-formats/src/bcpack-tables.bin",
+        "the same BCPack constant tables in the vendored macbox-gdk runner (runners/sources/macbox)",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
@@ -54,7 +61,8 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
     for path in &files {
-        if EXCEPTIONS.iter().any(|(p, _)| p == path) {
+        let rel = vendored(path);
+        if EXCEPTIONS.iter().any(|(p, _)| *p == rel) {
             continue;
         }
         let content = if staged {
@@ -72,7 +80,7 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
                 Err(_) => continue,
             }
         };
-        for problem in check(path, &content) {
+        for problem in check(rel, &content) {
             violations.push(format!("{path}: {problem}"));
         }
     }
@@ -88,6 +96,15 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
          see docs/asset-policy.md",
         violations.len()
     )
+}
+
+/// Vendored runner sources (`runners/sources/<runner>/...`) are upstream
+/// repositories with the same rules: checked as if at their own root, so
+/// their own exceptions and README art apply to them as well.
+fn vendored(path: &str) -> &str {
+    path.strip_prefix("runners/sources/")
+        .and_then(|rest| rest.split_once('/'))
+        .map_or(path, |(_, inner)| inner)
 }
 
 fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
