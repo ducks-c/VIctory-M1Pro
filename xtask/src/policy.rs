@@ -17,6 +17,7 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
     // Source patches applied to the Wine VIctory runs on (tools/macos/patches).
     "patch",
+    "plist",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -38,7 +39,27 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ),
     (
         "crates/gdk-formats/src/bcpack-tables.bin",
-        "the same BCPack constant tables in the vendored macbox-gdk runner (runners/sources/macbox)",
+        "the same BCPack constant tables in the vendored macbox-gdk runner (runners/sources/macbox and macbox-gdk)",
+    ),
+    (
+        "GTA VI (VIctory).app/Contents/MacOS/launch",
+        "macOS Game Mode wrapper bundle launcher stub",
+    ),
+    (
+        "GTA VI (VIctory).app/Contents/MacOS/wine",
+        "macOS Game Mode wrapper bundle wine entry stub",
+    ),
+    (
+        "GTA VI (VIctory).app/Contents/_CodeSignature/CodeResources",
+        "macOS Game Mode wrapper bundle code signature manifest",
+    ),
+    (
+        "GTA VI (VIctory).app/Contents/lib",
+        "macOS Game Mode wrapper bundle wine lib symlink",
+    ),
+    (
+        "GTA VI (VIctory).app/Contents/Resources/wineserver",
+        "macOS Game Mode wrapper bundle wineserver symlink",
     ),
 ];
 
@@ -98,10 +119,13 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     )
 }
 
-/// Vendored runner sources (`runners/sources/<runner>/...`) are upstream
-/// repositories with the same rules: checked as if at their own root, so
-/// their own exceptions and README art apply to them as well.
+/// Vendored runner sources (`runners/sources/<runner>/...` and `macbox-gdk/...`)
+/// are upstream repositories with the same rules: checked as if at their own
+/// root, so their own exceptions and README art apply to them as well.
 fn vendored(path: &str) -> &str {
+    if let Some(inner) = path.strip_prefix("macbox-gdk/") {
+        return inner;
+    }
     path.strip_prefix("runners/sources/")
         .and_then(|rest| rest.split_once('/'))
         .map_or(path, |(_, inner)| inner)

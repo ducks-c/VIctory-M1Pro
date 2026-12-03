@@ -1,0 +1,18 @@
+# User runtime patches for 720p output (1280x720) + hang watchdog off
+# hang watchdog heartbeat
+2215bdc 732e 6690
+# hang watchdog frame check 1
+2215c70 7404 6690
+# hang watchdog frame check 2
+2215d84 7404 6690
+# output size -> 1280x720
+224352b 8b0d9b0370088b860402000039c1750d8b9608020000e8ea4b2300eb208bbe080200008b2d7c03700889c189fae8d34b230039fd7407b101e8388eb4fe b800050000898604020000bfd002000089be080200008b2d8903700889c189fae8e04b230039fd7414b101e8458eb4feeb0bcccccccccccccccccccccc
+# back buffer pool check -> jmp +1
+247af25 483dffff1f007601cc 483dffff1f00eb01cc
+# upscaler div clamp trampoline
+5f40966 cccccccccccccccccccccccccccccc 8b8f0c01000085c97502b101f7f1c3
+# upscaler div -> call trampoline
+28f03e8 f7b70c010000 e87905650390
+# ui max display mode -> 1280x720
+615c100 000f0000700800003c00000001000000 00050000d00200003c00000001000000
+
