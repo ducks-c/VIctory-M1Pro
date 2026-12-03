@@ -1879,9 +1879,25 @@ impl State {
         }
         fresh.sort_unstable();
         fresh.dedup();
-        for u in used.iter().filter(tables) {
-            if !fresh.contains(&u.slot) {
-                self.table_entry(list, u, compute);
+        {
+            let pass = self
+                .heaps
+                .iter()
+                .copied()
+                .filter(|&at| at != 0)
+                .find_map(|at| {
+                    // SAFETY: `self.heaps` holds bound live heaps (same as `heap_of`).
+                    let heap = unsafe { &*(at as *const crate::descriptor::Heap) };
+                    (!heap.samplers()).then(|| heap.host()).flatten()
+                })
+                .map(|host| host.viewed.pass_in_place());
+            for u in used.iter().filter(tables) {
+                if !fresh.contains(&u.slot) {
+                    self.table_entry(list, u, compute);
+                    if let Some(p) = &pass {
+                        p.enter_if_full();
+                    }
+                }
             }
         }
         let mut made = Vec::new();

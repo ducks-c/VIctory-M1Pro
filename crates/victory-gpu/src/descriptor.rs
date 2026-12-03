@@ -216,6 +216,13 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    // Fast lock-free path once `heap.host` is populated in its `OnceLock`.
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -223,6 +230,71 @@ fn mirror(handle: u64) {
             drop(pending);
             if let Some(host) = host {
                 host.mirror(index, handle, false);
+            }
+        }
+    }
+}
+
+/// Mirrors `count` consecutive descriptors starting at `dst` (stride `step`),
+/// acquiring `SHADER_HEAPS` once and batching census updates under one
+/// `bindless::Pass` when `count > 1`.
+#[cfg(windows)]
+fn mirror_range(dst: u64, step: u64, count: u64) {
+    if count == 0 {
+        return;
+    }
+    if count == 1 {
+        mirror(dst);
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    let waited = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MirrorWaitUs);
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    drop(waited);
+    let Some(at) = heap_at(&heaps, dst) else {
+        return;
+    };
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+    // the `SHADER_HEAPS` lock we hold here.
+    let heap = unsafe { &*(at as *const Heap) };
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            let pass = (!heap.samplers()).then(|| host.viewed.pass_in_place());
+            for i in 0..count {
+                let handle = dst + i * step;
+                if let Some(index) = heap.index(handle) {
+                    host.mirror(index, handle, false);
+                    if let Some(p) = &pass {
+                        p.enter_if_full();
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => {
+            for i in 0..count {
+                if let Some(index) = heap.index(dst + i * step) {
+                    pending.push(index);
+                }
+            }
+        }
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                let pass = (!heap.samplers()).then(|| host.viewed.pass_in_place());
+                for i in 0..count {
+                    let handle = dst + i * step;
+                    if let Some(index) = heap.index(handle) {
+                        host.mirror(index, handle, false);
+                        if let Some(p) = &pass {
+                            p.enter_if_full();
+                        }
+                    }
+                }
             }
         }
     }
@@ -1451,9 +1523,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // SAFETY: both ranges are descriptor slots the title owns.
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
-        }
+        mirror_range(dst, step, u64::from(count));
     }
 }
 

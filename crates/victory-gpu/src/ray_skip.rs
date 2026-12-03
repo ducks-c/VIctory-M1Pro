@@ -119,8 +119,13 @@ pub(crate) const BVH_COPY: u8 = 16;
 /// `CS_ScreenProbes_Trace`, `CS_TraceReflectionRays`, `CS_TraceRays`, etc.;
 /// opt-in via `VICTORY_RAY_SKIP=...,ray_prep`).
 pub(crate) const RAY_PREP: u8 = 32;
+/// Optional low-spec performance skips for constrained GPUs (opt-in via
+/// `VICTORY_RAY_SKIP=...,paraboloid,hair_shadow,volumetrics,weathering`):
+/// trims heavy paraboloid local shadow culling, hair-only shadow masks,
+/// distant volumetric scattering/clouds, and weathering classification.
+pub(crate) const PERF_EXTRA: u8 = 64;
 /// The parts, in the order the counts below keep them.
-const PARTS: [u8; 6] = [RESOLVE, ACTIVATE, SHADOW, SKIN, BVH_COPY, RAY_PREP];
+const PARTS: [u8; 7] = [RESOLVE, ACTIVATE, SHADOW, SKIN, BVH_COPY, RAY_PREP, PERF_EXTRA];
 
 /// The parts left out when `VICTORY_RAY_SKIP` is unset or empty: the screen
 /// probes' activation and the shadow rays, the two whose work on a
@@ -130,7 +135,7 @@ pub(crate) const DEFAULT: u8 = ACTIVATE | SHADOW;
 
 /// The programs' names, as their shader containers hold them (followed by
 /// a part of their own and `_Wrapped`).
-const NAMES: [(u8, &[u8]); 25] = [
+const NAMES: [(u8, &[u8]); 33] = [
     (RESOLVE, b"CS_RaytracingResolve"),
     (ACTIVATE, b"CS_ScreenProbes_ActivateRays"),
     (SHADOW, b"CS_RaytraceShadows_Mixed"),
@@ -156,6 +161,14 @@ const NAMES: [(u8, &[u8]); 25] = [
     (RAY_PREP, b"CS_TraceSpecularRays"),
     (RAY_PREP, b"CS_TraceGI"),
     (RAY_PREP, b"CS_TraceRays"),
+    (PERF_EXTRA, b"ParaboloidShadows"),
+    (PERF_EXTRA, b"CS_GenerateShadowMasks_HairOnly"),
+    (PERF_EXTRA, b"CS_DenoiseShadowMaskLDSPacked"),
+    (PERF_EXTRA, b"CS_FarScatter"),
+    (PERF_EXTRA, b"CS_CloudDensityField"),
+    (PERF_EXTRA, b"CS_CloudMap"),
+    (PERF_EXTRA, b"CS_CacheWaterExtinction"),
+    (PERF_EXTRA, b"CS_ClassifyWeatheringTiles"),
 ];
 
 /// The parts `value` of `VICTORY_RAY_SKIP` turns on, and whether it was
@@ -175,6 +188,7 @@ fn parts(value: Option<&str>) -> (u8, bool) {
             "skin" => SKIN,
             "bvh_copy" | "bvh-copy" | "bvhcopy" => BVH_COPY,
             "ray_prep" | "ray-prep" | "rayprep" => RAY_PREP,
+            "perf_extra" | "perf-extra" | "lowspec" => PERF_EXTRA,
             _ => return (0, false),
         };
     }
@@ -252,7 +266,8 @@ fn what(parts: u8) -> Option<String> {
             SHADOW => "CS_RaytraceShadows_Mixed and CS_TraceShadowRays (the local lights' shadow rays)",
             SKIN => "CSComputeSkinning (BVH mesh skinning)",
             BVH_COPY => "CopyForBVH (BVH vertex arena copies)",
-            _ => "CS_RayBudgeting/CS_RayPrePass/CS_Trace* (unbuilt-BVH ray prep & trace)",
+            RAY_PREP => "CS_RayBudgeting/CS_RayPrePass/CS_Trace* (unbuilt-BVH ray prep & trace)",
+            _ => "ParaboloidShadows/HairOnly/FarScatter/Clouds/Weathering (low-spec GPU trim)",
         })
         .collect();
     if what.is_empty() {
@@ -315,7 +330,7 @@ fn kind_of(container: &[u8]) -> u8 {
 static PROGRAMS: Mutex<Option<HashMap<String, u8>>> = Mutex::new(None);
 
 /// Programs known so far, by part ([`PARTS`]).
-static KNOWN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static KNOWN: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Shader hash -> extracted ASCII entry-point name (populated only when
 /// `VICTORY_GPU_PROFILE=1`).
@@ -391,6 +406,7 @@ fn name(part: u8) -> &'static str {
         SKIN => "CSComputeSkinning",
         BVH_COPY => "CopyForBVH",
         RAY_PREP => "CS_RayBudgeting/CS_RayPrePass/CS_Trace*",
+        PERF_EXTRA => "ParaboloidShadows/HairOnly/FarScatter/Clouds/Weathering",
         _ => "CS_RaytracingResolve",
     }
 }
@@ -411,7 +427,7 @@ pub(crate) fn kind<'a>(hashes: impl Iterator<Item = &'a str>) -> u8 {
 }
 
 /// Dispatches left out since the last [`log`], by part ([`PARTS`]).
-static LEFT_OUT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static LEFT_OUT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A dispatch of a pipeline of `kind` was left out.
 pub(crate) fn left_out(kind: u8) {
@@ -424,14 +440,15 @@ pub(crate) fn left_out(kind: u8) {
 
 /// The line logged with the frame line, `left` dispatches left out over
 /// `frames` frames and `known` programs seen, by part.
-fn frame_line(left: [u64; 6], frames: f64, known: [u64; 6]) -> String {
-    let [resolve, activate, shadow, skin, bvh_copy, ray_prep] = left.map(|n| n as f64 / frames.max(1.0));
+fn frame_line(left: [u64; 7], frames: f64, known: [u64; 7]) -> String {
+    let [resolve, activate, shadow, skin, bvh_copy, ray_prep, perf_extra] = left.map(|n| n as f64 / frames.max(1.0));
     format!(
         "ray passes left out while the BVH builder is held back (VICTORY_RAY_SKIP): \
          {resolve:.1} CS_RaytracingResolve, {activate:.1} CS_ScreenProbes_ActivateRays, \
-         {shadow:.1} shadow-ray, {skin:.1} CSComputeSkinning, {bvh_copy:.1} CopyForBVH and {ray_prep:.1} ray-prep dispatches/frame; \
-         programs known {}, {}, {}, {}, {} and {}",
-        known[0], known[1], known[2], known[3], known[4], known[5]
+         {shadow:.1} shadow-ray, {skin:.1} CSComputeSkinning, {bvh_copy:.1} CopyForBVH, \
+         {ray_prep:.1} ray-prep and {perf_extra:.1} perf-extra dispatches/frame; \
+         programs known {}, {}, {}, {}, {}, {} and {}",
+        known[0], known[1], known[2], known[3], known[4], known[5], known[6]
     )
 }
 

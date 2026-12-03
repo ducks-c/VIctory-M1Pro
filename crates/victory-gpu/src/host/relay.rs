@@ -997,6 +997,23 @@ fn heaps_only(f: &Flight, copy: &Shadow) -> bool {
 /// writes the copy, which a later flight's shaders may be writing: there the
 /// declaration still waits for the last flight that may write the copy
 /// (counted apart by kind).
+/// `VICTORY_RELAY_WC_AHEAD=1`: tracked write-combined copies whose GPU writes
+/// never copy back (`VICTORY_WC_NO_BACK=1`) keep no snapshot and arm no pages,
+/// and their pending ranges are already counted per submission — so a write
+/// declared on them goes ahead of flights in the air just like an aliased copy.
+fn wc_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_RELAY_WC_AHEAD").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_RELAY_WC_AHEAD=1: declarations on tracked write-combined no-copy-back copies go ahead without waiting for flights in the air"
+            );
+        }
+        on
+    })
+}
+
 pub(crate) fn declare(copy: &Arc<Shadow>, marked: bool) -> u64 {
     let key = Arc::as_ptr(copy) as usize;
     let (by, last) = {
@@ -1010,7 +1027,7 @@ pub(crate) fn declare(copy: &Arc<Shadow>, marked: bool) -> u64 {
         (l.given + 1, last)
     };
     let Some((seq, everywhere, heaps)) = last else { return by };
-    if copy.is_aliased() {
+    if copy.is_aliased() || (wc_ahead() && copy.skip_wc_copy_back() && copy.tracker().is_some()) {
         DECLARE[if marked { D_AHEAD_MARKED } else { D_AHEAD_COUNTED }].fetch_add(1, Relaxed);
         DECLARE_ALL[0].fetch_add(1, Relaxed);
         return by;
